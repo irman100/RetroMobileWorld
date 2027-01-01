@@ -1,8 +1,6 @@
 package org.retromobile.world
 
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.TimeZone
 import android.os.SystemClock
 import android.util.Log
@@ -47,6 +45,9 @@ class C3EmuEngine : PhoneSystemEngine {
     @Volatile private var pauseFlushPending = false
     @Volatile private var nativeThread: Thread? = null
     private var storageDirectory: File? = null
+    private val diskJournal = C3DiskJournal()
+    @Volatile var storageSaveError: String? = null
+        private set
     @Volatile private var cachedFrame: PhoneMachineFrame? = null
     private var frameSerial = -1
     private var nextWaitMillis = 0.0
@@ -91,9 +92,22 @@ class C3EmuEngine : PhoneSystemEngine {
             }
         }
 
-        storageDirectory = persistentStorageDirectory.apply { mkdirs() }
+        // A failed prior save remains bound to the old session. Flush it before
+        // stopping/clearing the native disks or selecting a new directory.
+        persistDirtyStorageIfDue(force = true)
+        val targetStorage = persistentStorageDirectory.apply {
+            check(isDirectory || mkdirs()) { "Unable to open C: storage directory." }
+        }
+        // A failed guest can leave held or deferred keys in the host queue.
+        // Reset them only after the previous save and new directory validation
+        // have succeeded, before the new native machine starts.
+        matrixInput.clear()
         C3EmuNative.nativeStop()
         C3EmuNative.nativeClearDisks()
+        storageDirectory = targetStorage
+        // Recover any durable replay while the newly selected native disks are
+        // empty. If recovery fails, the new directory remains the retry target.
+        persistDirtyStorageIfDue(force = true)
         C3EmuNative.nativeSetFileFromPath(0, firmware.core.file.absolutePath)
             .requireNativeSuccess("MCUSW")
         firmware.languagePack?.let {
@@ -228,7 +242,7 @@ class C3EmuEngine : PhoneSystemEngine {
         try {
             while (realtimeLoopRequested && !closed) {
                 if (pauseFlushPending) {
-                    runCatching { persistDirtyStorageIfDue(force = true) }
+                    flushStorageOnPause()
                     pauseFlushPending = false
                 }
                 if (state == PhoneMachineState.PAUSED) {
@@ -322,7 +336,7 @@ class C3EmuEngine : PhoneSystemEngine {
             }
         } finally {
             if (pauseFlushPending || state == PhoneMachineState.PAUSED) {
-                runCatching { persistDirtyStorageIfDue(force = true) }
+                flushStorageOnPause()
                 pauseFlushPending = false
             }
             synchronized(realtimeLoopLock) {
@@ -375,15 +389,16 @@ class C3EmuEngine : PhoneSystemEngine {
     }
 
     /** Queue matrix edges for consumption before the next CPU slice. */
-    fun sendMatrixKeyAsync(index: Int, pressed: Boolean) {
+    fun sendMatrixKeyAsync(index: Int, pressed: Boolean): Boolean {
         if (index !in 0..255 || closed || state !in setOf(
                 PhoneMachineState.READY,
                 PhoneMachineState.RUNNING,
                 PhoneMachineState.PAUSED
             )
-        ) return
+        ) return false
         matrixInput.enqueue(index, pressed)
         nativeThread?.let(LockSupport::unpark)
+        return true
     }
 
     /** Both press and release edges are consumed on the native owner thread. */
@@ -412,7 +427,7 @@ class C3EmuEngine : PhoneSystemEngine {
             if (!closed && !loopActive) {
                 executor.execute {
                     nativeThread = Thread.currentThread()
-                    runCatching { persistDirtyStorageIfDue(force = true) }
+                    flushStorageOnPause()
                     pauseFlushPending = false
                 }
             }
@@ -429,14 +444,18 @@ class C3EmuEngine : PhoneSystemEngine {
     override fun stop() {
         if (closed) return
         stopRealtimeLoop()
-        if (state != PhoneMachineState.STOPPED) {
-            runCatching {
-                onNativeThread {
-                    persistDirtyStorageIfDue(force = true)
-                    matrixInput.clear()
-                    C3EmuNative.nativeStop()
-                }
+        onNativeThread {
+            if (storageDirectory == null && state == PhoneMachineState.STOPPED) return@onNativeThread
+            try {
+                persistDirtyStorageIfDue(force = true)
+            } catch (error: Throwable) {
+                // Keep native flash and the pending Kotlin batch available for retry.
+                state = PhoneMachineState.FAILED
+                throw error
             }
+            matrixInput.clear()
+            C3EmuNative.nativeStop()
+            storageDirectory = null
             state = PhoneMachineState.STOPPED
             cachedFrame = null
             pendingAudio = null
@@ -445,9 +464,14 @@ class C3EmuEngine : PhoneSystemEngine {
 
     override fun close() {
         if (closed) return
-        stop()
-        closed = true
-        executor.shutdown()
+        try {
+            stop()
+        } finally {
+            // Activity destruction is terminal. If saving failed after replay
+            // staging, the next boot can recover it without a live owner thread.
+            closed = true
+            executor.shutdown()
+        }
     }
 
     private fun restorePersistentStorage(directory: File) {
@@ -486,44 +510,24 @@ class C3EmuEngine : PhoneSystemEngine {
 
     private fun persistDirtyStorage() {
         val directory = storageDirectory ?: return
-        val encoded = C3EmuNative.nativeDrainDirtyDisks()
-        if (encoded.isEmpty()) return
-        directory.mkdirs()
-        val buffer = ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN)
-        while (buffer.hasRemaining()) {
-            require(buffer.remaining() >= DISK_RECORD_HEADER_BYTES) {
-                "Native flash journal contains a truncated record header."
-            }
-            val device = buffer.int
-            val offsetValue = buffer.double
-            val flags = buffer.int
-            val diskSize = buffer.long
-            require(device >= 0 && offsetValue.isFinite() && offsetValue >= 0.0 && diskSize >= 0L) {
-                "Native flash journal contains invalid metadata."
-            }
-            val offset = offsetValue.toLong()
-            require(offsetValue == offset.toDouble()) {
-                "Native flash journal contains a non-integral chunk offset."
-            }
+        try {
+            diskJournal.flush(directory, C3EmuNative::nativeDrainDirtyDisks)
+            storageSaveError = null
+        } catch (error: Throwable) {
+            storageSaveError = error.message ?: error.javaClass.simpleName
+            state = PhoneMachineState.FAILED
+            throw IllegalStateException("Память C: не сохранена. Повтори остановку. " + storageSaveError, error)
+        }
+    }
 
-            File(directory, "dev_${device}.size").writeText(diskSize.toString())
-            val chunkFile = File(directory, "dev_${device}_${offset}.chunk")
-            if ((flags and 1) != 0) {
-                require(buffer.remaining() >= CHUNK_BYTES) {
-                    "Native flash journal contains a truncated 64 KiB chunk."
-                }
-                val data = ByteArray(CHUNK_BYTES)
-                buffer.get(data)
-                val staging = File(directory, ".${chunkFile.name}.tmp")
-                staging.writeBytes(data)
-                if (chunkFile.exists() && !chunkFile.delete()) {
-                    staging.delete()
-                    error("Unable to replace saved C: storage chunk.")
-                }
-                check(staging.renameTo(chunkFile)) { "Unable to commit saved C: storage chunk." }
-            } else if (chunkFile.exists()) {
-                check(chunkFile.delete()) { "Unable to remove cleared C: storage chunk." }
-            }
+    private fun flushStorageOnPause() {
+        try {
+            persistDirtyStorageIfDue(force = true)
+        } catch (error: Throwable) {
+            // A pause is asynchronous; report the failure and prevent resume from
+            // running over the unsaved session. Stop or boot can retry the batch.
+            state = PhoneMachineState.FAILED
+            Log.e("C3EmuStorage", "C: save failed; pending batch retained", error)
         }
     }
 
@@ -538,7 +542,6 @@ class C3EmuEngine : PhoneSystemEngine {
         const val AUDIO_CHANNELS = 2
         private const val FRAME_BYTES = LCD_WIDTH * LCD_HEIGHT * 4
         private const val CHUNK_BYTES = 64 * 1024
-        private const val DISK_RECORD_HEADER_BYTES = 4 + 8 + 4 + 8
         private const val STORAGE_FLUSH_INTERVAL_MS = 1_000L
         private const val FRAME_DELIVERY_INTERVAL_MS = 15L
 

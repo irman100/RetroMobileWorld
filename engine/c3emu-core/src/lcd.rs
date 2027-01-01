@@ -138,6 +138,11 @@ impl Panel {
             (self.pix[0] & 0xFC, self.pix[1] & 0xFC, self.pix[2] & 0xFC)
         };
         self.pix.clear();
+        self.write_rgb(r, g, bl);
+    }
+
+    /// Commit one fully decoded pixel and advance exactly the existing DCS cursor.
+    fn write_rgb(&mut self, r: u8, g: u8, bl: u8) {
         if self.x < WIDTH && self.y < HEIGHT {
             let i = (self.y * WIDTH + self.x) * 3;
             self.gram[i..i + 3].copy_from_slice(&[r, g, bl]);
@@ -211,6 +216,17 @@ pub fn write_dma(s: &mut State, addr: u64, val: u32, width: usize) {
         return write(s, addr, val);
     }
     let (r, g, b) = ((val >> 16) as u8, (val >> 8) as u8, val as u8);
+    // A complete DMA pixel with no pending DCS byte can be decoded in one
+    // operation. Non-memory commands and mixed CPU/DMA partial pixels must
+    // retain the byte-by-byte behavior below.
+    if matches!(s.panel.cmd, 0x2C | 0x3C) && s.panel.pix.is_empty() {
+        if s.panel.bpp_bytes == 2 {
+            s.panel.write_rgb(r & 0xF8, g & 0xFC, b & 0xF8);
+        } else {
+            s.panel.write_rgb(r & 0xFC, g & 0xFC, b & 0xFC);
+        }
+        return;
+    }
     if s.panel.bpp_bytes == 2 {
         let v = ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3);
         s.panel.data((v >> 8) as u8);
@@ -219,5 +235,149 @@ pub fn write_dma(s: &mut State, addr: u64, val: u32, width: usize) {
         s.panel.data(r);
         s.panel.data(g);
         s.panel.data(b);
+    }
+}
+
+#[cfg(test)]
+mod dma_pixel_tests {
+    use super::*;
+
+    // Original DMA byte path, retained as the independent reference.
+    fn original(panel: &mut Panel, val: u32) {
+        let (r, g, b) = ((val >> 16) as u8, (val >> 8) as u8, val as u8);
+        if panel.bpp_bytes == 2 {
+            let v = ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3);
+            panel.data((v >> 8) as u8);
+            panel.data(v as u8);
+        } else {
+            panel.data(r);
+            panel.data(g);
+            panel.data(b);
+        }
+    }
+
+    fn configure(p: &mut Panel, bpp: u8) {
+        p.command(0x3A);
+        p.data(bpp);
+        p.command(0x2A);
+        for byte in [0, 1, 0, 3] { p.data(byte); }
+        p.command(0x2B);
+        for byte in [0, 7, 0, 8] { p.data(byte); }
+        p.command(0x2C);
+    }
+
+    fn equal(actual: &Panel, reference: &Panel) {
+        assert_eq!(actual.gram, reference.gram);
+        assert_eq!((actual.x, actual.y), (reference.x, reference.y));
+        assert_eq!(actual.pix, reference.pix);
+        assert_eq!(actual.params, reference.params);
+        assert_eq!(actual.cmd, reference.cmd);
+        assert_eq!(actual.col, reference.col);
+        assert_eq!(actual.row, reference.row);
+        assert_eq!(actual.bpp_bytes, reference.bpp_bytes);
+        assert_eq!(actual.frames, reference.frames);
+        assert_eq!(actual.pixels_written, reference.pixels_written);
+        assert_eq!(actual.frames_same, reference.frames_same);
+        assert_eq!(actual.frames_changed, reference.frames_changed);
+    }
+
+    #[test]
+    fn dma_pixels_match_old_byte_path_for_both_formats_and_cursor_wrap() {
+        for bpp in [5, 6] {
+            let mut s = State::default();
+            let mut reference = Panel::new();
+            configure(&mut s.panel, bpp);
+            configure(&mut reference, bpp);
+            for command in [0x2C, 0x3C] {
+                s.panel.command(command);
+                reference.command(command);
+                for i in 0..257u32 {
+                    let pixel = i.wrapping_mul(0x0012A5EB) ^ 0xFF145E71;
+                    write_dma(&mut s, LCDC + REG_DATA, pixel, 4);
+                    original(&mut reference, pixel);
+                }
+                equal(&s.panel, &reference);
+            }
+        }
+    }
+
+    #[test]
+    fn dma_fallback_preserves_partial_pixels_and_non_memory_commands() {
+        for bpp in [5, 6] {
+            let mut s = State::default();
+            let mut reference = Panel::new();
+            configure(&mut s.panel, bpp);
+            configure(&mut reference, bpp);
+            // Partial pixel written by CPU before DMA begins.
+            s.panel.data(0xAB);
+            reference.data(0xAB);
+            for value in [0x112233, 0x445566, 0x778899] {
+                write_dma(&mut s, LCDC + REG_DATA, value, 4);
+                original(&mut reference, value);
+                equal(&s.panel, &reference);
+            }
+            for command in [0x2A, 0x2B, 0x3A, 0xDA] {
+                s.panel.command(command);
+                reference.command(command);
+                for value in [0x001234, 0x01356A] {
+                    write_dma(&mut s, LCDC + REG_DATA, value, 4);
+                    original(&mut reference, value);
+                }
+                equal(&s.panel, &reference);
+                assert_eq!(s.panel.resp, reference.resp);
+            }
+            // Other access width uses old single-byte behavior.
+            s.panel.command(0x2C);
+            reference.command(0x2C);
+            write_dma(&mut s, LCDC + REG_DATA, 0x1234, 2);
+            reference.data(0x34);
+            equal(&s.panel, &reference);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release-only full-frame DMA microbenchmark"]
+    fn dma_replay_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const FRAMES: usize = 100;
+        let pixels: Vec<u32> = (0..WIDTH * HEIGHT).map(|i| (i as u32).wrapping_mul(0x0012A5EB)).collect();
+        for bpp in [5, 6] {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for trial in 0..5 {
+                let mut s = State::default();
+                let mut reference = Panel::new();
+                s.panel.bpp_bytes = if bpp == 5 { 2 } else { 3 };
+                reference.bpp_bytes = s.panel.bpp_bytes;
+                let run_old = |p: &mut Panel| {
+                    let t = Instant::now();
+                    for _ in 0..FRAMES {
+                        p.command(0x2C);
+                        for &val in &pixels { original(p, black_box(val)); }
+                    }
+                    black_box(&p.gram);
+                    t.elapsed().as_secs_f64()
+                };
+                let run_new = |s: &mut State| {
+                    let t = Instant::now();
+                    for _ in 0..FRAMES {
+                        s.panel.command(0x2C);
+                        for &val in &pixels { write_dma(s, LCDC + REG_DATA, black_box(val), 4); }
+                    }
+                    black_box(&s.panel.gram);
+                    t.elapsed().as_secs_f64()
+                };
+                let (a,b) = if trial % 2 == 0 {
+                    let a=run_old(&mut reference); let b=run_new(&mut s); (a,b)
+                } else {
+                    let b=run_new(&mut s); let a=run_old(&mut reference); (a,b)
+                };
+                equal(&s.panel, &reference);
+                old.push(a); new.push(b);
+            }
+            old.sort_by(f64::total_cmp); new.sort_by(f64::total_cmp);
+            println!("bpp={} old={:?} new={:?} median ratio={:.3}x", bpp, old, new, old[2]/new[2]);
+        }
     }
 }

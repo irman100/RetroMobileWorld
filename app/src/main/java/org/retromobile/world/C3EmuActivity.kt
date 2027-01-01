@@ -357,10 +357,15 @@ class C3EmuActivity : Activity() {
     private fun stopFirmware() {
         stopRunLoop()
         fileExecutor.execute {
-            engine.stop()
+            val result = runCatching { engine.stop() }
             runOnUiThread {
                 stopAudio()
-                if (!destroyed) showMessage("Эмулятор остановлен. Память сохранена.")
+                if (!destroyed) result.onSuccess {
+                    showMessage("Эмулятор остановлен. Память сохранена.")
+                }.onFailure { error ->
+                    showMessage("Память C: не сохранена. Повтори остановку. " +
+                        (error.message ?: error.javaClass.simpleName))
+                }
             }
         }
     }
@@ -533,6 +538,9 @@ class C3EmuActivity : Activity() {
     override fun onResume() {
         super.onResume()
         syncHostClock()
+        engine.storageSaveError?.let {
+            showMessage("Память C: не сохранена. Повтори остановку. $it")
+        }
         if (engine.state == PhoneMachineState.PAUSED) engine.resume()
         if (engine.state == PhoneMachineState.RUNNING || engine.state == PhoneMachineState.READY) {
             runCatching { audioTrack?.play() }
@@ -543,8 +551,18 @@ class C3EmuActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         stopRunLoop()
-        fileExecutor.execute { engine.stop() }
-        super.onBackPressed()
+        fileExecutor.execute {
+            val result = runCatching { engine.stop() }
+            runOnUiThread {
+                stopAudio()
+                if (!destroyed) result.onSuccess {
+                    finish()
+                }.onFailure { error ->
+                    showMessage("Память C: не сохранена. Повтори остановку перед выходом. " +
+                        (error.message ?: error.javaClass.simpleName))
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -558,7 +576,11 @@ class C3EmuActivity : Activity() {
         stopAudio()
         frameExecutor.shutdown()
         audioExecutor.shutdown()
-        fileExecutor.execute { engine.close() }
+        fileExecutor.execute {
+            runCatching { engine.close() }.onFailure { error ->
+                Log.e("C3EmuStorage", "Unable to save C: while closing Activity", error)
+            }
+        }
         fileExecutor.shutdown()
         super.onDestroy()
     }
