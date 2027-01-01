@@ -1009,6 +1009,63 @@ impl<'a> Cpu<'a> {
         }
     }
 
+    /// A whole RAM transfer using an already validated current translation.
+    /// Native RAM pointers remain stable for the CPU lifetime. No callbacks or
+    /// TLB changes can occur in these direct accesses. Slow path stays untouched.
+    #[inline]
+    fn transfer_ptr(&self, va: u32, words: u32, write: bool) -> Option<*mut u8> {
+        if words < 2 || words > 16 || (va & 0xfff) > 4096 - 4 * words {
+            return None;
+        }
+        let size = 4 * words;
+        if !write {
+            return self.rd_fast(va, size);
+        }
+        if let Some(p) = self.wr_fast(va, size) {
+            return Some(p);
+        }
+        // Includes code/data sharing the same physical page. Certify the entire
+        // range cannot invalidate an instruction; otherwise use original stores.
+        let t = self.tlb[(va >> PAGE_BITS) as usize & (TLB_N - 1)];
+        if t.vpn != va >> PAGE_BITS || t.perm & self.wr_perm == 0
+            || t.host.is_null() || self.sctlr & 2 != 0 || !self.rw_hooks.is_empty()
+            || self.code_range_overlaps(t.pa | (va & 0xfff), size as usize)
+        {
+            return None;
+        }
+        Some(unsafe { t.host.add((va & 0xfff) as usize) })
+    }
+
+    /// Read ordinary banked registers and optional PC word after validating the
+    /// whole range. Returns the PC value separately, to preserve mode/IRQ logic.
+    fn load_reg_list_fast(&mut self, start: u32, mut list: u32) -> Option<Option<u32>> {
+        let p = self.transfer_ptr(start, list.count_ones(), false)?;
+        let mut off = 0usize;
+        let mut pc = None;
+        while list != 0 {
+            let reg = list.trailing_zeros() as usize;
+            let value = u32::from_le(unsafe { (p.add(off) as *const u32).read_unaligned() });
+            if reg == 15 { pc = Some(value); } else { self.regs[reg] = value; }
+            list &= list - 1;
+            off += 4;
+        }
+        Some(pc)
+    }
+
+    /// Store ordinary banked registers and ARM PC using the exact original value.
+    fn store_reg_list_fast(&mut self, start: u32, mut list: u32) -> bool {
+        let Some(p) = self.transfer_ptr(start, list.count_ones(), true) else { return false };
+        let mut off = 0usize;
+        while list != 0 {
+            let reg = list.trailing_zeros() as usize;
+            let v = if reg == 15 { self.pc.wrapping_add(8) } else { self.regs[reg] };
+            unsafe { (p.add(off) as *mut u32).write_unaligned(v.to_le()) };
+            list &= list - 1;
+            off += 4;
+        }
+        true
+    }
+
     #[inline(always)]
     pub(crate) fn ld32(&mut self, va: u32) -> R<u32> {
         match self.rd_fast(va, 4) {

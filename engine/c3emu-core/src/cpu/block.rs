@@ -82,20 +82,24 @@ fn slot(va: u32) -> usize {
 }
 
 impl<'a> Cpu<'a> {
-    /// Test the actual physical store, wholly contained in one page (host writes
-    /// split at page boundaries, as do cross-page guest stores). The coarse line
-    /// mask still rules out unrelated pages/stores cheaply.
+    /// True if any byte of a wholly contained physical range might replace code.
+    /// This must use the same coarse/precise checks as each original store.
     #[inline]
-    pub(super) fn smc_check_range(&mut self, pa: u32, n: usize) {
+    pub(super) fn code_range_overlaps(&self, pa: u32, n: usize) -> bool {
         debug_assert!(n > 0 && (pa as usize & 4095) + n <= 4096);
         let page = pa >> PAGE_BITS;
         let start = pa as usize & 4095;
         let first = start >> LINE_BITS;
         let last = (start + n - 1) >> LINE_BITS;
         let mask = ((1u64 << (last - first + 1)) - 1) << (first + ((page as usize & 3) * 16));
-        if self.code_lines[(page >> 2) as usize] & mask != 0
+        self.code_lines[(page >> 2) as usize] & mask != 0
             && self.code_coverage.get(&page).is_none_or(|coverage| coverage.overlaps(start, n))
-        {
+    }
+
+    /// Test the actual store; invalidate and end block only if code is touched.
+    #[inline]
+    pub(super) fn smc_check_range(&mut self, pa: u32, n: usize) {
+        if self.code_range_overlaps(pa, n) {
             self.smc(pa);
         }
     }
