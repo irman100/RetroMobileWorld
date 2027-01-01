@@ -9,7 +9,7 @@
 //!   date / time editor writes them (2000-01-01 is weekday 6).
 //! * Watchdog block (src/watchdog.c) @0x088A0000, +0x08: free-running seconds.
 //!
-//! Both run on the phone's clock (emulated time: OS-timer ticks), so they stay
+//! Both run on the phone's clock (emulated time: internal model ticks), so they stay
 //! deterministic; the time of day starts at `epoch` (seconds since 2000-01-01; the
 //! live window and the web page set it to the host's local time).
 

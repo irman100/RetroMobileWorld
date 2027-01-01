@@ -1223,7 +1223,7 @@ impl<'a> Machine<'a> {
         if !s.soc.irqs_taken.is_empty() || s.soc.wfi_count > 0 {
             let v: Vec<String> = s.soc.irqs_taken.iter().map(|(n, c)| format!("irq{n} x{c}")).collect();
             println!("[emu] IRQs taken: {} | WFI idles: {} (idle DSP frames {}) | timer now={} compare={} armed={}",
-                     v.join(", "), s.soc.wfi_count, s.soc.idle_frames, crate::soc::now(&s),
+                     v.join(", "), s.soc.wfi_count, s.soc.idle_frames, crate::soc::os_counter(&s),
                      s.soc.timer_compare, s.soc.timer_armed);
             let (ic, pc, v, n) = s.soc.last_compare;
             println!("[emu] last compare write @{ic} pc=0x{pc:08x} value={v} (now was {n}); last timer IRQ @{}",

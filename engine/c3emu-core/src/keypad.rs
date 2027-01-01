@@ -16,7 +16,7 @@ pub const KPD_BASE: u64 = 0x088C_E080;
 const STATE_LO: u64 = 0x20;
 const STATE_HI: u64 = 0x24;
 pub const KPD_IRQ: u32 = 5;
-/// How long an injected key stays down, in OS-timer ticks (5120 Hz): 120 ms.
+/// How long an injected key stays down, in internal model ticks (5120 Hz): 120 ms.
 pub const HOLD_TICKS: u32 = 614;
 
 #[derive(Default)]
@@ -119,14 +119,14 @@ pub fn tap(s: &mut State, key: u8) {
     hold(s, key, HOLD_TICKS);
 }
 
-/// Press a key now and release it `ticks` OS-timer ticks later.
+/// Press a key now and release it `ticks` internal model ticks later.
 pub fn hold(s: &mut State, key: u8, ticks: u32) {
     set_key(s, key, true);
     let t = crate::soc::now(s).wrapping_add(ticks.max(1));
     s.keypad.releases.push((t, key));
 }
 
-/// Release a held key `ticks` OS-timer ticks from now (a host key released too soon for
+/// Release a held key `ticks` internal model ticks from now (a host key released too soon for
 /// the OS to have seen it).
 pub fn release_after(s: &mut State, key: u8, ticks: u32) {
     let t = crate::soc::now(s).wrapping_add(ticks.max(1));

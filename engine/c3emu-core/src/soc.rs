@@ -15,7 +15,8 @@
 //!          disable = bic @0x808183D4)
 //!   +0x08  acknowledge, write-1-to-clear (0x80818370)
 //!   +0x0C  pending (dispatcher @0x80818620 tests it against its line table)
-//! The clock rate is not known; TIMER_INSNS_PER_TICK is a placeholder.
+//! The guest-visible OS counter is 1024 Hz. Emulated elapsed time is tracked separately
+//! at 5120 Hz so audio, RTC, DSP frames, held keys and real-time pacing keep their units.
 
 use std::collections::BTreeMap;
 
@@ -57,8 +58,13 @@ pub struct SocState {
     pub catch_up: u64,
 }
 
-/// OS timer rate (ticks per second).
+/// Internal model ticks per second (existing unit for pacing and device deadlines).
 pub const TIMER_HZ: u64 = 5120;
+/// In RM-614 08.71 the OS clock getter (0x807C529C) reads TIMER_COUNTER and
+/// converts to milliseconds as (u64::from(raw) * 1000) >> 10.
+const OS_COUNTER_HZ: u64 = 1024;
+const OS_DIV: u64 = TIMER_HZ / OS_COUNTER_HZ;
+const _: () = assert!(TIMER_HZ % OS_COUNTER_HZ == 0);
 
 /// Real-time pacing (live window, web): the phone's clock is kept on the wall clock.
 /// Ahead (the emulator is faster than the 208 MHz part): sleep. Behind (it is slower —
@@ -84,8 +90,35 @@ pub fn pace(s: &mut State) {
     }
 }
 
+fn model_ticks(s: &State) -> u64 {
+    s.icount / TIMER_INSNS_PER_TICK + s.soc.clock_skip
+}
+
+/// Model clock, modulo 2^32, as used by the other existing peripherals.
 pub fn now(s: &State) -> u32 {
-    (s.icount / TIMER_INSNS_PER_TICK + s.soc.clock_skip) as u32
+    model_ticks(s) as u32
+}
+
+/// Guest-visible free-running OS counter. Divide before narrowing so wrapping
+/// the 5120-Hz model clock cannot cause a discontinuity in the 1024-Hz domain.
+pub(crate) fn os_counter(s: &State) -> u32 {
+    (model_ticks(s) / OS_DIV) as u32
+}
+
+/// Convert a guest counter deadline to elapsed internal ticks. Retain the
+/// fractional phase: e.g. one raw tick ahead can be 1..=5 internal ticks away.
+fn internal_until_compare(s: &State) -> u64 {
+    let t = model_ticks(s);
+    let counter = (t / OS_DIV) as u32;
+    if compare_due(counter, s.soc.timer_compare) {
+        return 0; // even during the write-sync guard, never jump past a due compare
+    }
+    let raw_delta = u64::from(s.soc.timer_compare.wrapping_sub(counter));
+    raw_delta * OS_DIV - t % OS_DIV
+}
+
+fn compare_due(counter: u32, compare: u32) -> bool {
+    (counter.wrapping_sub(compare) as i32) >= 0
 }
 
 fn enable_mask(s: &State, bank: usize) -> u32 {
@@ -96,7 +129,7 @@ fn enable_mask(s: &State, bank: usize) -> u32 {
 pub fn read(s: &mut State, addr: u64) -> Option<u32> {
     if addr == TIMER_COUNTER {
         sync_clock(s);
-        return Some(now(s));
+        return Some(os_counter(s));
     }
     let bank = INTC_BANKS.iter().position(|&b| addr == b + INTC_PENDING)?;
     update_timer(s);
@@ -109,7 +142,7 @@ pub fn write(s: &mut State, addr: u64, val: u32) {
         s.soc.timer_compare = val;
         s.soc.timer_armed = true;
         s.soc.compare_written_at = s.icount;
-        s.soc.last_compare = (s.icount, 0, val, now(s));
+        s.soc.last_compare = (s.icount, 0, val, os_counter(s));
         return;
     }
     for (bank, &b) in INTC_BANKS.iter().enumerate() {
@@ -122,10 +155,10 @@ pub fn write(s: &mut State, addr: u64, val: u32) {
 }
 
 fn update_timer(s: &mut State) {
-    let n = now(s);
+    let n = os_counter(s);
     if s.soc.timer_armed
         && s.icount >= s.soc.compare_written_at + TIMER_SYNC_INSNS
-        && (n.wrapping_sub(s.soc.timer_compare) as i32) >= 0
+        && compare_due(n, s.soc.timer_compare)
     {
         s.soc.timer_armed = false;
         s.soc.intc_raw[0] |= 1 << TIMER_IRQ;
@@ -206,7 +239,7 @@ pub fn take_irq(uc: &mut Uc<'_>, s: &mut State, pc: u64) -> bool {
 }
 
 pub fn on_block(uc: &mut Uc<'_>, s: &mut State, addr: u64, thumb: bool) {
-    // The devices only change state when the OS-timer tick advances (every 40625
+    // The devices are polled when the internal model tick advances (every 40625
     // instructions) — or right after a compare write, until its sync window ends.
     let t = now(s);
     let in_sync = s.soc.timer_armed && s.icount.wrapping_sub(s.soc.compare_written_at) <= TIMER_SYNC_INSNS + 64;
@@ -262,11 +295,11 @@ pub fn on_wfi(s: &mut State) -> bool {
     true
 }
 
-/// OS-timer ticks until the next device event (timer compare, device deadlines, the
+/// Internal model ticks until the next device event (timer compare, device deadlines, the
 /// next TDMA frame).
 fn ticks_to_next_event(s: &State) -> u64 {
     let n = now(s);
-    let mut t = if s.soc.timer_armed { s.soc.timer_compare.wrapping_sub(n) as u64 } else { u64::MAX };
+    let mut t = if s.soc.timer_armed { internal_until_compare(s) } else { u64::MAX };
     for d in [crate::sim::next_deadline(s), crate::keypad::next_deadline(s), crate::gptimer::next_deadline(s)].into_iter().flatten() {
         t = t.min(d.wrapping_sub(n) as u64);
     }
@@ -340,4 +373,236 @@ pub fn exact_devices(uc: &mut Uc<'_>, s: &mut State) -> u64 {
         next = next.min(at.max(s.icount + 1));
     }
     next
+}
+
+#[cfg(test)]
+mod os_counter_tests {
+    use super::*;
+
+    #[test]
+    fn os_counter_hz_divides_before_u32_wrap() {
+        let mut s = State::default();
+        for ticks in [0, 1, 4, 5, 6, 5119, 5120, 5121, (1_u64 << 32) - 1, 1_u64 << 32,
+                      ((1_u64 << 32) - 1) * 5 + 4, (1_u64 << 32) * 5] {
+            s.soc.clock_skip = ticks;
+            assert_eq!(read(&mut s, TIMER_COUNTER), Some((ticks / 5) as u32));
+            assert_eq!(now(&s), ticks as u32);
+        }
+        s.soc.clock_skip = 4;
+        s.icount = TIMER_INSNS_PER_TICK - 1;
+        assert_eq!(os_counter(&s), 0);
+        s.icount += 1;
+        assert_eq!(os_counter(&s), 1);
+    }
+
+    #[test]
+    fn compare_irq_is_one_shot_and_rewrite_uses_the_raw_domain() {
+        let mut s = State::default();
+        let bit = 1 << TIMER_IRQ;
+        write(&mut s, TIMER_COMPARE, 3);
+        write(&mut s, TIMER_COMPARE, 4); // replace before old deadline
+        s.icount = 19 * TIMER_INSNS_PER_TICK;
+        update_timer(&mut s);
+        assert_eq!(os_counter(&s), 3);
+        assert_eq!(s.soc.intc_raw[0] & bit, 0);
+        assert!(s.soc.timer_armed);
+        s.icount += TIMER_INSNS_PER_TICK;
+        update_timer(&mut s);
+        assert_eq!(s.soc.intc_raw[0] & bit, bit);
+        assert!(!s.soc.timer_armed);
+        assert!(!irq_pending(&s)); // latched even while masked
+        write(&mut s, INTC_BASE, bit);
+        assert!(irq_pending(&s));
+        write(&mut s, INTC_BASE + INTC_ACK, bit);
+        update_timer(&mut s);
+        assert!(!irq_pending(&s)); // ack does not re-arm an elapsed compare
+        write(&mut s, TIMER_COMPARE, 4);
+        s.icount += TIMER_SYNC_INSNS - 1;
+        update_timer(&mut s);
+        assert!(!irq_pending(&s));
+        s.icount += 1;
+        update_timer(&mut s);
+        assert!(irq_pending(&s));
+    }
+
+    #[test]
+    fn idle_deadline_keeps_phase_wrap_and_earlier_device_deadline() {
+        let mut s = State::default();
+        s.soc.timer_armed = true;
+        for phase in 0..OS_DIV {
+            s.soc.clock_skip = u64::from(u32::MAX) * OS_DIV + phase;
+            s.soc.timer_compare = 1; // two raw ticks ahead, across counter wrap
+            let remaining = 2 * OS_DIV - phase;
+            assert_eq!(internal_until_compare(&s), remaining);
+            s.soc.next_frame = 0;
+            assert_eq!(ticks_to_next_event(&s), remaining);
+            // Zero is the pre-existing TDMA "not started" sentinel.
+            let tdma_delta = if now(&s).wrapping_add(3) == 0 { 2 } else { 3 };
+            s.soc.next_frame = now(&s).wrapping_add(tdma_delta);
+            assert_eq!(ticks_to_next_event(&s), u64::from(tdma_delta));
+            s.soc.timer_compare = os_counter(&s);
+            assert_eq!(internal_until_compare(&s), 0);
+        }
+    }
+
+    #[test]
+    fn overdue_compare_in_sync_does_not_idle_past_it() {
+        let mut s = State::default();
+        s.soc.clock_skip = 123;
+        s.icount = 2 * TIMER_SYNC_INSNS;
+        let counter = os_counter(&s);
+        write(&mut s, TIMER_COMPARE, counter.wrapping_sub(1));
+        let skipped = s.soc.clock_skip;
+        s.soc.next_frame = now(&s).wrapping_add(8);
+        assert_eq!(ticks_to_next_event(&s), 0);
+        on_wfi(&mut s);
+        assert_eq!(s.soc.clock_skip, skipped); // no jump past the fresh-write guard
+        assert!(s.soc.timer_armed);
+        s.icount += TIMER_SYNC_INSNS;
+        update_timer(&mut s);
+        assert!(!s.soc.timer_armed);
+        assert_ne!(s.soc.intc_raw[0] & (1 << TIMER_IRQ), 0);
+        assert!(!compare_due(0, 1 << 31)); // match the IRQ's signed half-range rule
+    }
+
+    #[test]
+    fn bus_compare_readback_and_wrapped_wfi_irq() {
+        let (mut s, mut cpu) = (State::default(), crate::uc::new_cpu().unwrap());
+        assert!(!s.soc.timer_armed);
+        assert_eq!(read(&mut s, TIMER_COUNTER), Some(0));
+        // Use the real bus; readback is stored raw, not re-scaled.
+        s.soc.clock_skip = u64::from(u32::MAX) * OS_DIV + 2;
+        s.icount = TIMER_SYNC_INSNS + 1;
+        crate::bus::write(&mut cpu, &mut s, "s", TIMER_COMPARE, 4, 1);
+        assert_eq!(crate::bus::read(&mut cpu, &mut s, "s", TIMER_COMPARE, 4), 1);
+        assert_eq!(ticks_to_next_event(&s), 8);
+        let before = s.soc.clock_skip;
+        on_wfi(&mut s);
+        assert_eq!(s.soc.clock_skip - before, 8);
+        assert_eq!(read(&mut s, TIMER_COUNTER), Some(1));
+        assert_ne!(s.soc.intc_raw[0] & (1 << TIMER_IRQ), 0);
+        assert!(!s.soc.timer_armed);
+    }
+
+    #[test]
+    fn oscillator_correction_does_not_rescale_rtc_or_audio() {
+        let mut s = State::default();
+        let mut uc = crate::uc::new_cpu().unwrap();
+        s.audio.record = Some(Vec::new());
+        // No firmware and all tone frequencies zero: only count synthetic silence.
+        crate::audio::command(&mut uc, &mut s, 0x4b, [0, 0, 0]);
+        crate::audio::tick(&mut uc, &mut s);
+        s.soc.clock_skip = TIMER_HZ;
+        crate::audio::tick(&mut uc, &mut s);
+        assert_eq!(crate::rtc::read(&s, crate::rtc::WDT_SECONDS), Some(1));
+        assert_eq!(s.audio.record.as_ref().unwrap().len(), 2 * crate::audio::OUT_RATE as usize);
+        assert_eq!(os_counter(&s), 1024);
+    }
+}
+
+#[cfg(test)]
+mod independent_os_clock_tests {
+    use super::*;
+    use crate::{gptimer, keypad, sim, rtc};
+
+    #[test]
+    fn independent_device_deadlines_keep_5120_hz_units() {
+        let mut s = State::default();
+        // Start at a non-zero fractional hardware-counter phase.
+        s.soc.clock_skip = 7;
+        let gp = gptimer::GPT_BASE;
+        gptimer::write(&mut s, gp + 8, 1000);
+        gptimer::write(&mut s, gp + 4, 1 << 31);
+        assert_eq!(gptimer::next_deadline(&s), Some(13));
+        sim::write(&mut s, sim::SIM_BASE, 1);
+        assert_eq!(sim::next_deadline(&s), Some(27));
+        assert!(!tdma(&mut s));
+        assert_eq!(s.soc.next_frame, 31);
+        keypad::hold(&mut s, 9, 614);
+        assert_eq!(keypad::next_deadline(&s), Some(621));
+        let compare = os_counter(&s).wrapping_add(100);
+        write(&mut s, TIMER_COMPARE, compare);
+        let before = s.soc.clock_skip;
+        assert_eq!(ticks_to_next_event(&s), 6);
+        assert!(on_wfi(&mut s));
+        assert_eq!(s.soc.clock_skip - before, 6);
+        assert_eq!(s.gptimer.expiries, 1);
+        assert_eq!(s.sim.timeouts, 0);
+        assert!(keypad::tapping(&s, 9));
+        assert!(on_wfi(&mut s));
+        assert_eq!(now(&s), 27);
+        assert_eq!(s.sim.timeouts, 1);
+        assert!(on_wfi(&mut s));
+        assert_eq!(now(&s), 31);
+        assert_eq!(s.soc.frames, 1);
+        assert_eq!(s.soc.next_frame, 55);
+        // The still-armed OS compare and key have not been rescaled with the counter.
+        assert!(s.soc.timer_armed);
+        assert!(keypad::tapping(&s, 9));
+        // Explicitly stop the GPT and change the simulated card reset, preserving reset behavior.
+        gptimer::write(&mut s, gp + 8, 200);
+        gptimer::write(&mut s, gp + 4, 1 << 31);
+        gptimer::write(&mut s, gp + 4, 0);
+        assert_eq!(gptimer::next_deadline(&s), None);
+        sim::write(&mut s, sim::SIM_BASE, 0);
+        assert_eq!(sim::next_deadline(&s), None);
+        s.soc.clock_skip = 621;
+        keypad::tick(&mut s);
+        assert!(!keypad::tapping(&s, 9));
+        assert_eq!(keypad::read(&mut s, keypad::KPD_BASE + 0x20).unwrap() & (1 << 9), 1 << 9);
+        // Despite slow guest counter, watchdog still tracks real model seconds.
+        s.soc.clock_skip = TIMER_HZ;
+        assert_eq!(rtc::read(&s, rtc::WDT_SECONDS), Some(1));
+    }
+
+    #[test]
+    fn exact_scheduler_preserves_instruction_limits_and_raw_tick_phase() {
+        let mut s = State::default();
+        let mut cpu = crate::uc::new_cpu().unwrap();
+        let bit = 1 << TIMER_IRQ;
+        s.icount = 4 * TIMER_INSNS_PER_TICK + 7;
+        write(&mut s, INTC_BASE, bit);
+        write(&mut s, TIMER_COMPARE, 1);
+        assert_eq!(os_counter(&s), 0);
+        assert_eq!(exact_devices(&mut cpu, &mut s), s.icount + TIMER_SYNC_INSNS);
+        s.icount += TIMER_SYNC_INSNS;
+        assert_eq!(exact_devices(&mut cpu, &mut s), 5 * TIMER_INSNS_PER_TICK);
+        assert!(s.soc.timer_armed);
+        assert!(!irq_pending(&s));
+        s.icount = 5 * TIMER_INSNS_PER_TICK - 1;
+        assert_eq!(exact_devices(&mut cpu, &mut s), 5 * TIMER_INSNS_PER_TICK);
+        assert!(!irq_pending(&s));
+        s.icount += 1;
+        assert_eq!(exact_devices(&mut cpu, &mut s), 6 * TIMER_INSNS_PER_TICK);
+        assert_eq!(os_counter(&s), 1);
+        assert!(irq_pending(&s));
+        write(&mut s, INTC_BASE + INTC_ACK, bit);
+        assert!(!irq_pending(&s));
+        assert!(!s.soc.timer_armed);
+    }
+
+    #[test]
+    fn modeled_time_catchup_respects_raw_phase_and_readback() {
+        let mut s = State::default();
+        s.icount = 9 * TIMER_INSNS_PER_TICK + 3;
+        s.soc.clock_skip = (u64::from(u32::MAX) * OS_DIV) - 7;
+        assert_eq!(os_counter(&s), u32::MAX);
+        assert_eq!(model_ticks(&s) % OS_DIV, 2);
+        write(&mut s, TIMER_COMPARE, 1);
+        write(&mut s, INTC_BASE, 1 << TIMER_IRQ);
+        assert_eq!(internal_until_compare(&s), 8);
+        // Simulate the model-clock skip of wall catch-up, with synchronization already elapsed.
+        s.icount += TIMER_SYNC_INSNS;
+        s.soc.clock_skip += 7;
+        update_timer(&mut s);
+        assert_eq!(os_counter(&s), 0);
+        assert_eq!(internal_until_compare(&s), 1);
+        assert!(!irq_pending(&s));
+        s.soc.clock_skip += 1;
+        update_timer(&mut s);
+        assert_eq!(os_counter(&s), 1);
+        assert!(irq_pending(&s));
+        assert_eq!(s.soc.timer_compare, 1);
+        assert!(!s.soc.timer_armed);
+    }
 }

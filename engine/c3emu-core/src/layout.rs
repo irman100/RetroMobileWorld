@@ -111,7 +111,7 @@ pub const IPC_DOORBELL: u64 = IPC_BASE + 0x24;
 /// DSP -> MCU interrupt line (handler registered by 0x807F48C8, ISR 0x807F4920).
 /// On hardware the DSP raises it every GSM TDMA frame (4.615 ms) as well.
 pub const DSP_IRQ: u32 = 1;
-/// One TDMA frame (4.615 ms) in OS-timer ticks (5120 Hz).
+/// One TDMA frame (4.615 ms) in internal model ticks (5120 Hz).
 pub const DSP_FRAME_TICKS: u64 = 24;
 
 /// OS timer (IRQ line 0): free-running counter + one-shot compare. See soc.rs.
@@ -119,9 +119,8 @@ pub const TIMER_BASE: u64 = 0x0880_0000;
 pub const TIMER_COMPARE: u64 = TIMER_BASE + 0x0C;
 pub const TIMER_COUNTER: u64 = TIMER_BASE + 0x10;
 pub const TIMER_IRQ: u32 = 0;
-/// OS timer rate: the OS converts ms to ticks as ms*5*1024/1000 (0x803AE8B2), i.e.
-/// 5120 Hz; consistent with the watchdog kick period (~6050 ticks ~= 1.2 s). At the
-/// 208 MHz MCU clock ("MCU PLL set 208000 kHz") that is ~40625 instructions per tick.
+/// Model instructions per internal tick at the existing nominal 208 MHz / 5120 Hz.
+/// The separate guest-visible 1024-Hz OS counter is derived in soc.rs.
 pub const TIMER_INSNS_PER_TICK: u64 = 40_625;
 /// Instructions after a compare write before it can match (see soc.rs).
 pub const TIMER_SYNC_INSNS: u64 = 256;

@@ -13,7 +13,7 @@
 //!   STATUS_NEWAUDFIFO_SW_FIFO_LOW 0x2A when below the threshold (the MCU refills),
 //!   _DONEPLAY 0x2C once the MCU flagged the end and the ring ran dry, _CANCELPLAY 0x2D.
 //!
-//! Samples are produced in emulated time (OS-timer ticks) and handed to a sink: the
+//! Samples are produced in emulated time (internal model ticks) and handed to a sink: the
 //! live window plays them through the host sound card, `--wav` records them.
 
 use std::collections::VecDeque;

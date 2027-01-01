@@ -81,3 +81,8 @@ the modeled guest time in the previous engine. This candidate changes
 neither the system timer nor guest-time formula. It must not be presented
 as correcting that defect until the timer source is independently matched
 and a game/clock regression has passed.
+
+Follow-up in 0.4.4: the [OS-counter audit](C3EMU_OS_COUNTER_RM614_0871.md)
+documents the specific 1024-Hz guest counter correction and real Java
+stopwatch/game observations. The 0.4.3 performance numbers above describe
+the old timer model; they are not a benchmark of the corrected game timing.

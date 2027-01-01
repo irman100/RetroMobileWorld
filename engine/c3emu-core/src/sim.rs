@@ -17,7 +17,7 @@ const CTRL: u64 = 0x00;
 const STATUS: u64 = 0x06;
 const IER: u64 = 0x0E;
 pub const SIM_IRQ: u32 = 4;
-/// ATR window in OS-timer ticks (5120 Hz): ~4 ms.
+/// ATR window in internal model ticks (5120 Hz): ~4 ms.
 const ATR_TIMEOUT_TICKS: u32 = 20;
 
 #[derive(Default)]
