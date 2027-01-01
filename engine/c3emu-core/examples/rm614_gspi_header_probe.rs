@@ -60,6 +60,17 @@ fn exercise(firmware: &[u8], ppm: &[u8], case: &Case) {
     ] {
         machine.uc.reg_write(reg, value).unwrap();
     }
+    // Independent state-machine dispatch probes enter the actual high-level
+    // WLAN state branch with only the scratch-object inputs it needs. The
+    // virtual call (not a synthetic success) selects the real constructor.
+    let high_level = matches!(case.entry, 0x804293E6 | 0x80429424);
+    if high_level {
+        let caller = OBJ + 0x600;
+        let wlan_state = OBJ + 0x700;
+        machine.uc.mem_write(caller + 0x48, &(OBJ as u32).to_le_bytes()).unwrap();
+        machine.uc.mem_write(sp + 0x20, &(wlan_state as u32).to_le_bytes()).unwrap();
+        machine.uc.reg_write(RegisterARM::R4, caller).unwrap();
+    }
     machine.hle_stop(TRANSPORT_CALL, "first_transport");
     let reason = machine.run_fast(case.entry | 1, CUTOFF, |_| true);
     let state = machine.st.borrow();
@@ -69,6 +80,11 @@ fn exercise(firmware: &[u8], ppm: &[u8], case: &Case) {
     let tx_len = machine.uc.reg_read(RegisterARM::R2).unwrap();
     let sp = machine.uc.reg_read(RegisterARM::SP).unwrap();
     let rx_len = u32::from_le_bytes(machine.uc.mem_read_as_vec(sp, 4).unwrap().try_into().unwrap());
+    if high_level {
+        let expected_state = if case.entry == 0x804293E6 { 0x10u32 } else { 0x11 };
+        let stored = machine.uc.mem_read_as_vec(OBJ + 0x700 + 0x30, 4).unwrap();
+        assert_eq!(stored, expected_state.to_le_bytes());
+    }
     assert_eq!(tx_len, case.expected_tx_length);
     assert_eq!(rx_len, case.expected_rx_length);
     let bytes = machine.uc.mem_read_as_vec(TX, 8).unwrap();
@@ -98,6 +114,8 @@ fn main() {
     };
     let cases = [
         case("INIT1", 0x802C0F2A,3,0,0,0,0,None,None,8,0),
+        case("state 0x10 dispatch INIT1", 0x804293E6,3,0,0,0,0,None,None,8,0),
+        case("state 0x11 dispatch INIT2", 0x80429424,3,0,0,0,0,Some(0x0000A004),None,20,8),
         case("INIT2 fixed test",0x802C0F4E,3,0,0,0,0,Some(0x0000A004),None,20,8),
         case("INIT3 default",0x802C0F78,3,0,0,0,0,Some(0xC0000001),Some((1,0x80)),6,4),
         case("INIT3 higher speed",0x802C0F78,4,0,0,0,0,Some(0xC0000001),Some((1,0x90)),6,4),
