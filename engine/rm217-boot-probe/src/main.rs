@@ -144,6 +144,7 @@ struct Options {
     hle_secure_service6: bool,
     hle_secure_service6_launch: bool,
     no_handoff: bool,
+    native_nolo_toc: bool,
     pokes: Vec<(u32, u32)>,
     memory_tag0: Option<(u32, u32)>,
     ram_tag4: Option<(u32, u32)>,
@@ -205,6 +206,36 @@ fn bb5_entry_from_prefix(prefix: &[u8], image_base: u32) -> Option<u32> {
         return None;
     }
     Some(entry)
+}
+
+// Diagnostic only: validate that the physical image selected by the actual
+// NOLO TOC and the staged XIP image match the entire supplied MCUSW exactly.
+// This validates image identity and entry literals; it does NOT implement
+// the ROM's secure service, signature checks, or real address remapping.
+fn native_toc_launch_candidate(
+    cpu: &Uc<'_>,
+    requested: u32,
+    physical_base: u32,
+    xip_base: u32,
+    image: &[u8],
+) -> Option<u32> {
+    if requested != physical_base || image.is_empty() || image.len() > MAX_MCU_BYTES as usize {
+        return None;
+    }
+    let target = bb5_entry_from_prefix(&image[..image.len().min(0x500)], xip_base)?;
+    let mut buffer = [0u8; 4096];
+    for base in [physical_base, xip_base] {
+        for (i, chunk) in image.chunks(buffer.len()).enumerate() {
+            let offset = u32::try_from(i.checked_mul(buffer.len())?).ok()?;
+            let address = base.checked_add(offset)?;
+            if !c3emu::mmu::read_virt(cpu, address, &mut buffer[..chunk.len()])
+                || &buffer[..chunk.len()] != chunk
+            {
+                return None;
+            }
+        }
+    }
+    Some(target)
 }
 
 /// Thumb trampoline for the candidate non-returning NOLO image-start service:
@@ -418,6 +449,7 @@ fn parse_options() -> Result<Options, String> {
     let mut hle_secure_service6 = false;
     let mut hle_secure_service6_launch = false;
     let mut no_handoff = false;
+    let mut native_nolo_toc = false;
     let mut pokes = Vec::new();
     let mut memory_tag0 = None;
     let mut ram_tag4 = None;
@@ -464,6 +496,8 @@ fn parse_options() -> Result<Options, String> {
             memory_tag0 = Some(parse_ram_range(value)?);
         } else if let Some(value) = arg.strip_prefix("--ram-tag4=") {
             ram_tag4 = Some(parse_ram_range(value)?);
+        } else if arg == "--native-nolo-toc" {
+            native_nolo_toc = true;
         } else if arg == "--no-handoff" {
             no_handoff = true;
         } else if arg == "--help" || arg == "-h" {
@@ -476,9 +510,12 @@ fn parse_options() -> Result<Options, String> {
     }
 
     let archive = archive.ok_or_else(|| {
-        "usage: rm217-boot-probe <RM-217.zip> [--entry=mcusw|nolo] [--instructions=1000000] [--trace=96] [--ready-bit=ADDRESS:BIT ...] [--nor-id=MANUFACTURER:DEVICE] [--watch-pc=ADDRESS ...] [--disasm-thumb=ADDRESS:LENGTH ...] [--dump-image=ADDRESS:LENGTH ...] [--trace-bse-memory] [--legacy-unmapped-as-ram] [--hle-secure-service6] [--hle-secure-service6-launch] [--poke=ADDRESS:VALUE] [--memory-tag0=BASE:SIZE] [--ram-tag4=BASE:SIZE] [--ram-tag5=BASE:SIZE] [--no-handoff] [--r0=0] [--r1=0] [--r2=0] [--r3=0]".to_string()
+        "usage: rm217-boot-probe <RM-217.zip> [--entry=mcusw|nolo] [--instructions=1000000] [--trace=96] [--ready-bit=ADDRESS:BIT ...] [--nor-id=MANUFACTURER:DEVICE] [--watch-pc=ADDRESS ...] [--disasm-thumb=ADDRESS:LENGTH ...] [--dump-image=ADDRESS:LENGTH ...] [--trace-bse-memory] [--legacy-unmapped-as-ram] [--hle-secure-service6] [--hle-secure-service6-launch] [--poke=ADDRESS:VALUE] [--memory-tag0=BASE:SIZE] [--ram-tag4=BASE:SIZE] [--ram-tag5=BASE:SIZE] [--native-nolo-toc] [--no-handoff] [--r0=0] [--r1=0] [--r2=0] [--r3=0]".to_string()
     })?;
-    Ok(Options { archive, start_image, instructions, trace, initial_registers, ready_on_read, nor_id, watch_pc, disasm_thumb, dump_image, trace_bse_memory, legacy_unmapped_as_ram, hle_secure_service6, hle_secure_service6_launch, no_handoff, pokes, memory_tag0, ram_tag4, ram_tag5 })
+    if native_nolo_toc && start_image != StartImage::Nolo {
+        return Err("--native-nolo-toc requires --entry=nolo".to_string());
+    }
+    Ok(Options { archive, start_image, instructions, trace, initial_registers, ready_on_read, nor_id, watch_pc, disasm_thumb, dump_image, trace_bse_memory, legacy_unmapped_as_ram, hle_secure_service6, hle_secure_service6_launch, no_handoff, native_nolo_toc, pokes, memory_tag0, ram_tag4, ram_tag5 })
 }
 
 fn read_mcusw_from_archive(path: &PathBuf) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -686,6 +723,55 @@ fn build_nor_flash_image(firmware: &Fpsx, capacity: usize) -> Result<Vec<u8>, Bo
         );
     }
     Ok(image)
+}
+
+// The owner-provided RM-217 07.30 FPSX contains both the root TOC and a
+// real SWBL child table. The guest lookup scans 32-byte rows, resolves a
+// root-relative TOC list, and switches to a child containing the SWBL marker.
+// Parse only what the firmware's own NOLO lookup establishes. Do not alter
+// the original TOC, synthesize a child, or infer missing key/image payloads.
+fn native_toc_entry(image: &[u8], base: usize, name: &[u8]) -> Option<(usize, usize)> {
+    for i in 0usize..64 {
+        let offset = base.checked_add(i.checked_mul(0x20)?)?;
+        let row = image.get(offset..offset.checked_add(0x20)?)?;
+        if row[0x14] == 0xFF {
+            return None;
+        }
+        let label = &row[0x14..];
+        let len = label.iter().position(|&b| b == 0).unwrap_or(label.len());
+        if &label[..len] == name {
+            let relative = u32::from_le_bytes(row[0..4].try_into().ok()?) as usize;
+            let size = u32::from_le_bytes(row[4..8].try_into().ok()?) as usize;
+            return Some((base.checked_add(relative)?, size));
+        }
+    }
+    None
+}
+
+fn native_nolo_toc_image(image: &[u8]) -> Option<(usize, usize, usize)> {
+    let (children, _) = native_toc_entry(image, NOLO_TOC_ADDR as usize, b"TOC")?;
+    for i in 0usize..16 {
+        let off = children.checked_add(i.checked_mul(4)?)?;
+        let delta = u32::from_le_bytes(image.get(off..off.checked_add(4)?)?.try_into().ok()?);
+        if delta == u32::MAX {
+            return None;
+        }
+        let child = children.checked_add(delta as usize)?;
+        if child & 3 != 0 {
+            continue;
+        }
+        if image.get(child.checked_add(0x14)?..child.checked_add(0x18)?) != Some(b"SWBL") {
+            continue;
+        }
+        // Match the first structurally recognized child, rather than silently
+        // falling through to a different bank if its MCUSW entry is absent.
+        let (address, len) = native_toc_entry(image, child, b"MCUSW")?;
+        if len == 0 || image.get(address..address.checked_add(len)?).is_none() {
+            return None;
+        }
+        return Some((child, address, len));
+    }
+    None
 }
 
 fn image_table_relative_offset(load_address: u32, table_base: u32) -> u32 {
@@ -921,7 +1007,23 @@ fn run_probe(options: Options) -> Result<(), Box<dyn Error>> {
         StartImage::Mcusw => IMAGE_TABLE_ADDR,
         StartImage::Nolo => NOLO_TOC_ADDR,
     };
-    write_image_table(&mut uc, &firmware, main, xip_base, image_table_base)?;
+    if options.native_nolo_toc {
+        let physical = build_nor_flash_image(&firmware, NOR0_CAPACITY)?;
+        let (child, address, size) = native_nolo_toc_image(&physical)
+            .ok_or("native RM-217 NOLO TOC has no validated MCUSW record")?;
+        if address != main.addr as usize || size != main.data.len()
+            || physical.get(address..address + size) != Some(main.data.as_slice())
+        {
+            return Err("native NOLO TOC MCUSW record does not match selected FPSX image".into());
+        }
+        // Stage firmware bytes at their original physical addresses. No
+        // synthetic TOC and no invented contents for omitted regions.
+        uc.mem_write(0, &physical)
+            .map_err(|error| std::io::Error::other(format!("native NOR staging failed: {error:?}")))?;
+        println!("  [native NOLO TOC] root=0x{NOLO_TOC_ADDR:08X}, child=0x{child:08X}, MCUSW physical=0x{address:08X}, len=0x{size:08X}; original bytes preserved");
+    } else {
+        write_image_table(&mut uc, &firmware, main, xip_base, image_table_base)?;
+    }
     println!(
         "Selected image table base for {:?}: 0x{image_table_base:08X}",
         options.start_image
@@ -970,8 +1072,8 @@ fn run_probe(options: Options) -> Result<(), Box<dyn Error>> {
         uc.mem_write(NOLO_TOC_ADDR as u64, &toc_overlay)
             .map_err(|error| std::io::Error::other(format!("cannot restore NOLO TOC after NOR staging: {error:?}")))?;
         println!(
-            "  [experimental NOR0] staged full 32-MiB physical array; NOR[0..16]={:02X?}; synthetic NOLO TOC restored at 0x{NOLO_TOC_ADDR:08X}",
-            &flash_image[..16]
+            "  [experimental NOR0] staged full 32-MiB physical array; {} NOLO TOC restored at 0x{NOLO_TOC_ADDR:08X}",
+            if options.native_nolo_toc { "native" } else { "synthetic" }
         );
 
         let autoselect = Rc::new(Cell::new(false));
@@ -1099,6 +1201,8 @@ fn run_probe(options: Options) -> Result<(), Box<dyn Error>> {
         let unhandled_rom_fetch = Rc::clone(&unhandled_rom_fetch);
         let allow_secure_service6 = options.hle_secure_service6;
         let allow_secure_service6_launch = options.hle_secure_service6_launch;
+        let native_image = (options.native_nolo_toc && options.hle_secure_service6_launch)
+            .then(|| (main.addr, xip_base, main.data.clone()));
         let legacy_unmapped_as_ram = options.legacy_unmapped_as_ram;
         move |cpu, kind, address, size, value| {
             let pc = cpu.reg_read(RegisterARM::PC).unwrap_or(0) as u32;
@@ -1142,8 +1246,17 @@ fn run_probe(options: Options) -> Result<(), Box<dyn Error>> {
                             let _ = cpu.emu_stop();
                             return false;
                         }
-                        let Some(target) = bb5_entry_from_prefix(&prefix, r2) else {
-                            println!("  [NOLO ROM HLE] BB5 image at 0x{r2:08X} has no validated entry literals");
+                        let target = if let Some((physical, xip, image)) = native_image.as_ref() {
+                            let candidate = native_toc_launch_candidate(cpu, r2, *physical, *xip, image);
+                            if candidate.is_some() {
+                                println!("  [native NOLO candidate] physical=0x{physical:08X}, staged XIP=0x{xip:08X}; entire MCUSW matches supplied payload at both views; ROM service remains experimental HLE");
+                            }
+                            candidate
+                        } else {
+                            bb5_entry_from_prefix(&prefix, r2)
+                        };
+                        let Some(target) = target else {
+                            println!("  [NOLO ROM HLE] BB5 image at 0x{r2:08X} has no validated entry literals or matching physical/XIP payload");
                             unhandled_rom_fetch.set(Some((address as u32, pc, 6)));
                             let _ = cpu.emu_stop();
                             return false;
@@ -2105,7 +2218,7 @@ fn main() {
             }
         }
         Err(message) if message.is_empty() => {
-            println!("Usage: rm217-boot-probe <RM-217.zip> [--entry=mcusw|nolo] [--instructions=1000000] [--trace=96] [--ready-bit=ADDRESS:BIT ...] [--nor-id=MANUFACTURER:DEVICE] [--watch-pc=ADDRESS ...] [--disasm-thumb=ADDRESS:LENGTH ...] [--dump-image=ADDRESS:LENGTH ...] [--trace-bse-memory] [--legacy-unmapped-as-ram] [--hle-secure-service6] [--hle-secure-service6-launch] [--poke=ADDRESS:VALUE] [--memory-tag0=BASE:SIZE] [--ram-tag4=BASE:SIZE] [--ram-tag5=BASE:SIZE] [--no-handoff] [--r0=0] [--r1=0] [--r2=0] [--r3=0]");
+            println!("Usage: rm217-boot-probe <RM-217.zip> [--entry=mcusw|nolo] [--instructions=1000000] [--trace=96] [--ready-bit=ADDRESS:BIT ...] [--nor-id=MANUFACTURER:DEVICE] [--watch-pc=ADDRESS ...] [--disasm-thumb=ADDRESS:LENGTH ...] [--dump-image=ADDRESS:LENGTH ...] [--trace-bse-memory] [--legacy-unmapped-as-ram] [--hle-secure-service6] [--hle-secure-service6-launch] [--poke=ADDRESS:VALUE] [--memory-tag0=BASE:SIZE] [--ram-tag4=BASE:SIZE] [--ram-tag5=BASE:SIZE] [--native-nolo-toc] [--no-handoff] [--r0=0] [--r1=0] [--r2=0] [--r3=0]");
         }
         Err(message) => {
             eprintln!("{message}");
@@ -2359,6 +2472,31 @@ mod tests {
     }
 
     #[test]
+    fn native_toc_launch_requires_exact_full_payload_in_both_views() {
+        let physical = 0x0032_0000;
+        let xip = 0xF010_0000;
+        let mut cpu = new_cpu().unwrap();
+        for base in [physical, xip] {
+            cpu.mem_map(base as u64, 0x2000, Prot::ALL).unwrap();
+        }
+        let mut image = vec![0u8; 0x1800];
+        image[0..4].copy_from_slice(&BB5_MAGIC.to_le_bytes());
+        image[0x1C..0x20].copy_from_slice(&0x3D0u32.to_le_bytes());
+        image[0x444..0x448].copy_from_slice(&0xF010_03D0u32.to_le_bytes());
+        image[0x448..0x44C].copy_from_slice(&0xF010_0000u32.to_le_bytes());
+        for base in [physical, xip] {
+            cpu.mem_write(base as u64, &image).unwrap();
+        }
+        assert_eq!(native_toc_launch_candidate(&cpu, physical, physical, xip, &image), Some(0xF010_03D0));
+        assert_eq!(native_toc_launch_candidate(&cpu, physical + 4, physical, xip, &image), None);
+        cpu.mem_write((physical + 0x1400) as u64, &[1]).unwrap();
+        assert_eq!(native_toc_launch_candidate(&cpu, physical, physical, xip, &image), None);
+        cpu.mem_write((physical + 0x1400) as u64, &[0]).unwrap();
+        cpu.mem_write((xip + 0x1400) as u64, &[1]).unwrap();
+        assert_eq!(native_toc_launch_candidate(&cpu, physical, physical, xip, &image), None);
+    }
+
+    #[test]
     fn builds_thumb_launch_trampoline_with_four_saved_register_loads() {
         let code = secure_service6_launch_trampoline(0xF010_03D0);
         assert_eq!(&code[0..12], &[0x00, 0x98, 0x01, 0x99, 0x02, 0x9A, 0x03, 0x9B, 0x01, 0x4C, 0x20, 0x47]);
@@ -2405,6 +2543,28 @@ mod tests {
         assert!(parse_ready_bit("0x100000000:0").is_err());
         assert!(parse_ready_bit("0x20032D80:32").is_err());
         assert!(parse_ready_bit("0x20032D80").is_err());
+    }
+
+    #[test]
+    fn native_nolo_toc_resolves_bounded_root_child_and_mcusw_entry() {
+        let mut image = vec![0xFFu8; 0x1000];
+        fn row(image: &mut [u8], addr: usize, rel: u32, len: u32, name: &[u8]) {
+            image[addr..addr + 0x20].fill(0);
+            image[addr..addr + 4].copy_from_slice(&rel.to_le_bytes());
+            image[addr + 4..addr + 8].copy_from_slice(&len.to_le_bytes());
+            image[addr + 0x14..addr + 0x14 + name.len()].copy_from_slice(name);
+        }
+        row(&mut image, 0x400, 0, 0, b"RAP3");
+        row(&mut image, 0x420, 0x80, 0, b"TOC");
+        image[0x480..0x484].copy_from_slice(&0x180u32.to_le_bytes());
+        row(&mut image, 0x600, 0, 0, b"SWBL");
+        row(&mut image, 0x620, 0x300, 0x20, b"MCUSW");
+        assert_eq!(native_nolo_toc_image(&image), Some((0x600, 0x900, 0x20)));
+        assert_eq!(native_nolo_toc_image(&image[..0x910]), None);
+        image[0x634] = 0xFF;
+        assert_eq!(native_nolo_toc_image(&image), None);
+        image[0x480..0x484].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(native_nolo_toc_image(&image), None);
     }
 
     #[test]
