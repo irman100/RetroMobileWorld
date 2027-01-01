@@ -1,3 +1,4 @@
+mod ifnet_inspection;
 mod fs;
 mod packet_inspection;
 use std::{cell::RefCell,collections::BTreeMap,io::{self,BufRead,Write},rc::Rc,process::Command,time::{Duration,Instant}};
@@ -117,6 +118,7 @@ fn install_net_observers(m:&mut Machine) {
     let seen=std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeSet::<u32>::new()));
     let output_seen=seen.clone(); let output_alloc=allocs.clone();let output_pool=pool_allocs.clone();
     m.hle_fn(0x80237ace,"net_loop_output",Box::new(move |u,_s|{
+        ifnet_inspection::loopback_output(u);
         let p=u.reg_read(c3emu::uc::RegisterARM::R1).unwrap_or(0)as u32;
         if let Some(meta)=mbuf_header(u,p){
             if output_seen.borrow().len()<128{output_seen.borrow_mut().insert(p);}
@@ -198,7 +200,7 @@ fn main(){
  let mut m=Machine::new(0,parse_mmio_model(DEFAULT_MMIO_MODEL).unwrap()).unwrap();
  let (entry,_)=setup(&mut m,&fw,Some(&ppm),BootOptions{oslog_echo:false,isi:false,storage:Backend::Memory(disks)}).unwrap();
  m.st.borrow_mut().rtc.epoch=c3emu::rtc::epoch_from_unix(1798790400,0);
- keypad::config_trace(&mut m.st.borrow_mut(),true);install_net_observers(&mut m);m.fast_start(entry);println!("Ready: <t> ticks; key:<n> <t> gap; snap; end");
+ keypad::config_trace(&mut m.st.borrow_mut(),true);install_net_observers(&mut m);ifnet_inspection::observe(&mut m);m.fast_start(entry);println!("Ready: <t> ticks; key:<n> <t> gap; snap; end");
  for line in io::stdin().lock().lines(){
  let l=line.unwrap();let v:Vec<_>=l.split_ascii_whitespace().collect();
  if v.is_empty(){continue};if v[0]=="end"{break}

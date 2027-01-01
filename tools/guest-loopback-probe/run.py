@@ -34,7 +34,7 @@ def command(cmd):
   if not line:
    raise RuntimeError(f'guest probe exited {p.poll()} before {cmd}')
   log.write(line)
-  if line.strip().startswith(('NET_CALL','NET_ISI','LOCAL_TCP')): print(line.strip(),flush=True)
+  if line.strip().startswith(('NET_CALL','NET_ISI','LOCAL_TCP','IFNET')): print(line.strip(),flush=True)
   if line.strip()==final:print(final,flush=True);return
 def snap(label):
  command('snap')

@@ -53,3 +53,9 @@ exclusively. No firmware, output binary, private trace, local screenshot,
 game or stored phone data is part of this source kit. Keep your captures
 private. See docs/experiments/C3EMU_HOST_LOOPBACK_BRIDGE_20270101.md for
 scope, results, and limitations.
+
+The original interface lifecycle observer also reports IFNET metadata, including
+registered interface identity, index-table ownership, flags, MTU, proven
+output/input callback pointers and guest routing-context ID. This is a read-only
+observation, not an interface registration operation. See
+docs/experiments/C3EMU_NATIVE_IFNET_RX_20270101.md for the new evidence.
