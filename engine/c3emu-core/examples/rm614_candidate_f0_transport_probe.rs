@@ -3,7 +3,9 @@
 //! physical bit-order proof, or usable WLAN. Use exact-archive runner only.
 use c3emu::{
     bcm4329_candidate_transport::{CandidateTransport, HostWordConvention, SampleOrigin, StopReason, UndefinedSamplePolicy},
-    bcm4329_f0::{Bcm4329F0,AccessError},
+    bcm4329_f0::{Bcm4329F0,AccessError,BusSettings},
+    bcm4329_clock_domain::AvailabilityOrder,
+    bcm4329_modeled_f1::{ModeledF1,ClockProfile,Oscillator,Pll,PackageHypothesis,BackplaneScope,SampleOrigin as F1Origin},
     bcm4329_conditional_init::{ConditionalInit,Step,Origin,InitialTiming},
     gspi_header::GspiHeader,
     boot::{setup, BootOptions},
@@ -573,7 +575,8 @@ fn actual_control_shift(m:&mut Machine<'_>,stack:u64,tx:usize,rx:usize,c:&Rc<Ref
 // is derived from the native guest write words, NOT an installed snapshot.
 // The unresolved early extra clocks remain a stated assumption; no physical
 // state, readiness, OS synchronization, or usable WLAN is demonstrated.
-fn conditional_guest_prefix(fw:&[u8],ppm:&[u8],policy:UndefinedSamplePolicy,timing:InitialTiming)->Vec<u64>{
+fn conditional_guest_prefix(fw:&[u8],ppm:&[u8],policy:UndefinedSamplePolicy,timing:InitialTiming,
+    modeled_f1:Option<(ClockProfile,u64,PackageHypothesis,BackplaneScope)>)->Vec<u64>{
     let (mut m,stack,_strict_candidate)=machine(fw,ppm);
     let c=Rc::new(RefCell::new(ConditionalControl{
         model:ConditionalInit::new(timing),policy,words:0,write_status_known_low:0,
@@ -625,7 +628,8 @@ fn conditional_guest_prefix(fw:&[u8],ppm:&[u8],policy:UndefinedSamplePolicy,timi
     assert_eq!(&bytes[..4],&[4,0xa0,0,0x40]);
     assert_eq!(read_u32(&mut m,OBJ+0x44),status5);
     let (w6,r6)=actual_control_shift(&mut m,stack,20,8,&c);
-    assert_eq!(read_u32(&mut m,RX),0xfeed_bead);
+    let test_signature=read_u32(&mut m,RX);
+    assert_eq!(test_signature,0xfeed_bead);
     let status6=read_u32(&mut m,RX+4);
     assert_eq!(c.borrow().model.step(),Step::InterruptClear);
     // Actual test completion must compare recovered value (not a seeded
@@ -667,7 +671,13 @@ fn conditional_guest_prefix(fw:&[u8],ppm:&[u8],policy:UndefinedSamplePolicy,timi
     assert_eq!(evidence.model.evidence().unknown_resync_status_words,2);
     assert_eq!(evidence.model.evidence().conditional_write_count,5);
     assert_eq!(m.st.borrow().spi.tx_word_count(),57);
-    vec![w1,r1,dispatch2,w2,r2,restore,dispatch3,w3,r3,dispatch4,w4,r4,dispatch5,w5,r5,dispatch6,w6,r6,dispatch7,w7,r7,dispatch8,w8,r8,wait_dispatch]
+    let settings=evidence.model.settings();
+    drop(evidence);
+    let mut counts=vec![w1,r1,dispatch2,w2,r2,restore,dispatch3,w3,r3,dispatch4,w4,r4,dispatch5,w5,r5,dispatch6,w6,r6,dispatch7,w7,r7,dispatch8,w8,r8,wait_dispatch];
+    if let Some((profile,elapsed,package,scope))=modeled_f1 {
+        counts.extend(modeled_f1_guest(&mut m,stack,settings,test_signature,profile,elapsed,package,scope,policy));
+    }
+    counts
 }
 
 // Independent original F1 constructor and parser boundary controls. We do not
@@ -701,7 +711,7 @@ fn conditional_controls(fw:&[u8],ppm:&[u8],policies:[UndefinedSamplePolicy;4]){
     let mut conditional=Vec::new();
     for timing in [InitialTiming::ResetF0NoDelay,InitialTiming::Retained16BitDelay16] {
         for policy in policies {
-            conditional.push(conditional_guest_prefix(fw,ppm,policy,timing));
+            conditional.push(conditional_guest_prefix(fw,ppm,policy,timing,None));
         }
     }
     assert!(conditional.iter().all(|x|x==&conditional[0]));
@@ -710,6 +720,288 @@ fn conditional_controls(fw:&[u8],ppm:&[u8],policies:[UndefinedSamplePolicy;4]){
     assert!(clocks.iter().all(|x|x==&clocks[0]));
     println!("conditional_native_prefix_cases={} initial_timing_hypotheses=2 original_F0_writes=5 known_status_mask_bit2_only=true actual_test_FEEDBEAD_compared=true irq_clear_request_only=true next_state=0x21 actual_OS_wait_boundary=true total_words=57 same_instruction_counts={:?}; physical_initial_state=unknown; not_complete_WLAN",conditional.len(),conditional[0]);
     println!("dynamic_clock_gate_scratch_cases={} F1_write_constructor={} F1_read_constructor={} native_parser={} exact_guest_match=0x40_in_mask_0xC0; no_F1_clocks_or_OS_wait_completion",clocks.len(),clocks[0].0,clocks[0].1,clocks[0].2);
+}
+
+// Explicit candidate-model adapter, only in this manual probe. Unknown
+// status and unknown chipcommon upper bits are sampled as test representatives;
+// modeled clock byte/candidate low ID have distinct provenance, not physical
+// Nokia values or a complete chip identification.
+struct ModeledF1Control {
+    model:ModeledF1,
+    policy:UndefinedSamplePolicy,
+    words:usize,
+    clock_data_words:usize,
+    known_id_words:usize,
+    unknown_id_words:usize,
+    chipcontrol_repr:Vec<u16>,
+}
+struct ModeledF1Adapter(Rc<RefCell<ModeledF1Control>>);
+impl SpiTarget for ModeledF1Adapter {
+    fn transfer_word(&mut self,word:u16)->Option<u16>{
+        let mut c=self.0.borrow_mut();
+        let sample=c.model.shift_word(word)?;
+        let unknown=match c.policy{
+            UndefinedSamplePolicy::Fixed(v)=>v,
+            UndefinedSamplePolicy::Alternating(a,b)=>if c.words%2==0 {a}else{b},
+        };
+        c.words+=1;
+        match sample.origin{
+            F1Origin::ModeledClockRegister=>{assert_eq!(sample.known_mask,0xff);c.clock_data_words+=1;}
+            F1Origin::CandidateIdLow16=>{assert_eq!(sample.known_mask,0xffff);c.known_id_words+=1;}
+            F1Origin::CandidateIdUpperMasked=>{assert_eq!(sample.known_mask&0xff0f,0);c.unknown_id_words+=1;}
+            F1Origin::CandidateCoreIdMasked=>{assert_eq!(sample.known_mask,0x8ff0);}
+            F1Origin::CandidateCoreVendor=>{assert_eq!(sample.known_value,0x4243);}
+            F1Origin::UnknownChipControlData=>{
+                assert_eq!(sample.known_mask,0);c.chipcontrol_repr.push(unknown);
+            }
+            _=>{}
+        }
+        Some(sample.representative_for_control(unknown))
+    }
+}
+impl WlanBoardTarget for ModeledF1Adapter {
+    fn power_changed(&mut self,on:bool){self.0.borrow_mut().model.power_changed(on);}
+    fn select_changed(&mut self,on:bool){self.0.borrow_mut().model.select_changed(on);}
+}
+fn f1_shift(m:&mut Machine<'_>,stack:u64,tx:usize,rx:usize,c:&Rc<RefCell<ModeledF1Control>>)->(u64,u64){
+    let before=c.borrow().words;
+    select(m,true);write_setup(m,tx/2);
+    let w=run_bounded(m,0x8073_a838,0x8073_a862,"write_before_os_helper");
+    assert_eq!(m.uc.reg_read(RegisterARM::R4).unwrap(),(tx/2) as u64);
+    read_setup(m,stack,rx/2,RX);
+    let r=run_bounded(m,0x8073_a6e6,0x8073_a726,"read_before_os_helper");
+    select(m,false);assert_eq!(c.borrow().words-before,(tx+rx)/2);
+    assert_eq!(c.borrow().model.stop(),None);(w,r)
+}
+fn modeled_f1_guest(m:&mut Machine<'_>,stack:u64,settings:BusSettings,test_signature:u32,
+    profile:ClockProfile,elapsed:u64,package:PackageHypothesis,scope:BackplaneScope,policy:UndefinedSamplePolicy)->Vec<u64>{
+    let c=Rc::new(RefCell::new(ModeledF1Control{
+        model:ModeledF1::new_with_scope(profile,package,scope).unwrap(),policy,words:0,clock_data_words:0,known_id_words:0,unknown_id_words:0,chipcontrol_repr:Vec::new(),
+    }));
+    m.st.borrow_mut().spi.attach_wlan_board_target(Box::new(ModeledF1Adapter(Rc::clone(&c))));
+    c.borrow_mut().model.register_conditional_f0_prefix(settings,test_signature).unwrap();
+    // Explicit model-time scenario after native state0x21 wait boundary.
+    // Do NOT mock that OS callback, interpret literal0x2710 as time, or
+    // claim this delay was observed on the Nokia board.
+    c.borrow_mut().model.set_elapsed_model_us(elapsed).unwrap();
+    let (d1,bytes)=next_guest_descriptor(m,stack,0x8042_9628,0x22,6,4);
+    assert_eq!(&bytes[..5],&[1,0x70,0,0xd8,0x1b]);
+    let (w1,r1)=f1_shift(m,stack,6,4,&c);
+    let wstatus=read_u32(m,RX);assert_eq!(wstatus&4,0);
+    let (d2,bytes)=next_guest_descriptor(m,stack,0x8042_9634,0x24,20,6);
+    assert_eq!(&bytes[..4],&[1,0x70,0,0x58]);
+    assert_eq!(read_u32(m,OBJ+0x44),wstatus);
+    let (w2,r2)=f1_shift(m,stack,20,6,&c);
+    let clock_byte=m.uc.mem_read_as_vec(RX,1).unwrap()[0];
+    assert_eq!(clock_byte,c.borrow().model.clock().availability().unwrap().register);
+    let modeled_normal_alp=profile.order==AvailabilityOrder::AlpBit6HtBit7&&
+        profile.oscillator==Oscillator::DocumentedDefault8ms&&elapsed>8000;
+    assert_eq!((clock_byte&0xc0)==0x40,modeled_normal_alp);
+    let mut counts=vec![d1,w1,r1,d2,w2,r2];
+    if !modeled_normal_alp {
+        // Native branch check with actual modeled F1 RX byte, NOT a scratch
+        // ready toggle. Leave the guest at the rejecting comparison boundary.
+        m.uc.reg_write(RegisterARM::R4,OBJ+0x600).unwrap();
+        m.uc.reg_write(RegisterARM::SP,stack).unwrap();
+        let d=run_bounded(m,0x8042_964e,0x8042_9664,"modeled_clock_gate_reject");
+        let z=(m.uc.reg_read(RegisterARM::CPSR).unwrap()>>30)&1;
+        assert_eq!(z,0);assert_eq!(read_u32(m,stack+0x18),clock_byte as u32);
+        assert_eq!(c.borrow().model.counters().words,18);
+        assert_eq!(c.borrow().model.window().base(),None);
+        println!("modeled_candidate_clock_gate_rejected profile_order={:?} oscillator={:?} elapsed_model_us={} native_compare_insns={} no_backplane_access=true",profile.order,profile.oscillator,elapsed,d);
+        counts.push(d);return counts;
+    }
+    // Explicit invalid-window-cache fixture: force original guest to issue
+    // all three documented SB window-latch writes. Actual initial Nokia
+    // cache/hardware window not assumed. No F1 memory reads yet.
+    write_u32(m,stack+0x1c,(OBJ+0xd00) as u32);
+    write_u32(m,stack+0x28,(OBJ+0xe00) as u32);
+    write_u32(m,OBJ+0xc00+0x3c,0xffff_ffff);
+    let (d3,bytes)=next_guest_descriptor(m,stack,0x8042_964e,2,6,4);
+    assert_eq!(read_u32(m,stack+0x18),clock_byte as u32);
+    assert_eq!(&bytes[..5],&[1,0x50,0,0xd8,0]);
+    let (w3,r3)=f1_shift(m,stack,6,4,&c);
+    assert_eq!(c.borrow().model.window().base(),None);
+    assert_eq!(read_u32(m,RX)&4,0);
+    let (d4,bytes)=next_guest_descriptor(m,stack,0x8042_915e,3,6,4);
+    assert_eq!(&bytes[..5],&[1,0x58,0,0xd8,0]);
+    let (w4,r4)=f1_shift(m,stack,6,4,&c);
+    assert_eq!(c.borrow().model.window().base(),None);
+    assert_eq!(read_u32(m,RX)&4,0);
+    let (d5,bytes)=next_guest_descriptor(m,stack,0x8042_91a2,4,6,4);
+    assert_eq!(&bytes[..5],&[1,0x60,0,0xd8,0x18]);
+    let (w5,r5)=f1_shift(m,stack,6,4,&c);
+    assert_eq!(c.borrow().model.window().base(),Some(0x1800_0000));
+    assert_eq!(read_u32(m,RX)&4,0);
+    let (d6,bytes)=next_guest_descriptor(m,stack,0x8042_91d2,0x26,20,8);
+    assert_eq!(&bytes[..4],&[4,0,0,0x54]);
+    assert_eq!(read_u32(m,OBJ+0xc00+0x3c),0x1800_0000);
+    let (w6,r6)=f1_shift(m,stack,20,8,&c);
+    let received=read_u32(m,RX);
+    assert_eq!(received&0xffff,0x4329);
+    // First consequential unknown is package field (not guessed revision).
+    // Run original chip-ID comparison and decoding up to that package test.
+    // ID low16 is the selected documented BCM4329 model; higher bits are
+    // masked, so no actual phone identity or core revision is asserted.
+    m.uc.reg_write(RegisterARM::R4,OBJ+0x600).unwrap();
+    m.uc.reg_write(RegisterARM::SP,stack).unwrap();
+    let d7=run_bounded(m,0x8042_96ae,0x8042_9702,"first_package_dependent_compare");
+    assert_eq!(read_u32(m,OBJ+0x600+0x70),0x4329);
+    assert_eq!(read_u32(m,OBJ+0x600+0x74),(received>>16)&0xf);
+    assert_eq!(read_u32(m,OBJ+0x600+0x78),(received>>20)&0xf);
+    assert_eq!(m.uc.reg_read(RegisterARM::R1).unwrap(),((received>>20)&0xf) as u64);
+    assert_eq!(m.uc.reg_read(RegisterARM::R2).unwrap(),0x48000);
+    let c_ref=c.borrow();
+    assert_eq!(c_ref.model.counters().words,47);
+    assert_eq!(c_ref.model.counters().accepted_writes,4);
+    assert_eq!(c_ref.clock_data_words,1);assert_eq!(c_ref.known_id_words,1);assert_eq!(c_ref.unknown_id_words,1);
+    assert_eq!(m.st.borrow().spi.tx_word_count(),104);
+    drop(c_ref);
+    counts.extend([d3,w3,r3,d4,w4,r4,d5,w5,r5,d6,w6,r6,d7]);
+    if package==PackageHypothesis::Unknown {
+        println!("modeled_BCM4329_candidate_id_low16_known=true native_ID_branch_reached=true first_unknown_package_compare_insns={} F1_clock_and_window_words=47 upper_id_bits_unknown=true no_chip_revision_claim",d7);
+        return counts;
+    }
+    // Separate explicit documented package alternative in which package
+    // bits are model-known (0 or 1). Continue actual compare/branch only
+    // in that conditional model; do NOT pick a package for unknown case.
+    let selected=if package==PackageHypothesis::Package289{0}else{1};
+    assert_eq!((received>>20)&0xf,selected);
+    m.st.borrow_mut().hle_stops.remove(&0x8042_9702);
+    let (d8,bytes)=next_guest_descriptor(m,stack,0x8042_9702,0x27,20,8);
+    assert_eq!(&bytes[..4],&[4,0xe0,0x7f,0x54]);
+    assert_eq!(read_u32(m,OBJ+0x600+0x78),selected);
+    assert_eq!(read_u32(m,OBJ+0xe00+8),0x48000);
+    assert_eq!(c.borrow().model.counters().words,47); // core read not sent
+    println!("explicit_documented_package_hypothesis={:?} same_next_unsupported_core_revision_0x18000ffc=true native_constructor_insns={} no_physical_package_or_revision_claim",package,d8);
+    counts.push(d8);
+    if scope==BackplaneScope::CoreResetAndSymbolicChipControl{
+        counts.extend(modeled_core_guest(m,stack,&c,policy));
+    }
+    counts
+}
+
+fn verify_header(bytes:&[u8],write:bool,function:u8,address:u32,width:u16){
+    let h=GspiHeader::from_guest_le(bytes[..4].try_into().unwrap());
+    assert_eq!(h.is_write(),write);assert_eq!(h.function(),function);assert_eq!(h.address(),address);
+    assert_eq!(h.length_field(),width);
+}
+fn verify_write32(bytes:&[u8],address:u32,value:u32){
+    verify_header(bytes,true,1,address,4);
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()),value);
+}
+
+// Actual native core/PMU setup continuation in the explicit candidate model.
+// Unknown core revision stays masked; original guest stores it but these
+// next commands are independently checked for invariance. No ARM CPU or
+// firmware execution takes place. No unknown chipcontrol value is selected
+// by us: only a trial representative is carried through an identity RMW.
+fn modeled_core_guest(m:&mut Machine<'_>,stack:u64,c:&Rc<RefCell<ModeledF1Control>>,
+    policy:UndefinedSamplePolicy)->Vec<u64>{
+    let (w1,r1)=f1_shift(m,stack,20,8,c);
+    let core_word=read_u32(m,RX);
+    assert_eq!(core_word&0x8ff0,0x8000);
+    assert_eq!(core_word>>16,0x4243);
+    let unknown_rev=((core_word>>8)&0x70)|(core_word&0xf);
+    let (d2,bytes)=next_guest_descriptor(m,stack,0x8042_9724,0x2d,8,4);
+    assert_eq!(read_u32(m,OBJ+0x600+0x7c),unknown_rev);
+    verify_write32(&bytes,0xaf98,0x30001);
+    let (w2,r2)=f1_shift(m,stack,8,4,c);
+    assert!(c.borrow().model.core_evidence().reset_asserted);
+    assert!(c.borrow().model.core_evidence().core_clock_enabled);
+    assert!(c.borrow().model.core_evidence().force_gated_clocks);
+    let (d3,bytes)=next_guest_descriptor(m,stack,0x8042_9760,0x2e,8,4);
+    verify_write32(&bytes,0xaf9c,0);
+    let (w3,r3)=f1_shift(m,stack,8,4,c);
+    assert_eq!(c.borrow().model.core_evidence().serror_clear_requests,1);
+
+    // The actual intervening veneer reaches a pure flag helper, which
+    // reads caller+0x470 for null and stores a boolean in SPI object+0x7c.
+    // Test both flag values as explicit caller fixtures, not OS timing.
+    let fixture_flag=if policy==UndefinedSamplePolicy::Fixed(0){0}else{1};
+    write_u32(m,OBJ+0x600+0x470,fixture_flag);
+    let (d4,bytes)=next_guest_descriptor(m,stack,0x8042_977e,0x2f,8,4);
+    assert_eq!(read_u32(m,OBJ+0x7c),(fixture_flag==0) as u32);
+    verify_write32(&bytes,0xaf90,0);
+    let (w4,r4)=f1_shift(m,stack,8,4,c);
+    assert_eq!(c.borrow().model.core_evidence().serror_clear_requests,1);
+    assert_eq!(c.borrow().model.core_evidence().initiator_error_clear_requests,1);
+    let (d5,bytes)=next_guest_descriptor(m,stack,0x8042_97a4,0x31,8,4);
+    verify_write32(&bytes,0x8650,1);
+    let (w5,r5)=f1_shift(m,stack,8,4,c);
+    assert_eq!(c.borrow().model.core_evidence().chipcontrol_selector,Some(1));
+    let (d6,bytes)=next_guest_descriptor(m,stack,0x8042_97ce,0x32,20,8);
+    verify_header(&bytes,false,1,0x8654,4);
+    let (w6,r6)=f1_shift(m,stack,20,8,c);
+    let token=read_u32(m,RX);
+    {
+        let mut c=c.borrow_mut();
+        assert_eq!(c.chipcontrol_repr.len(),2);
+        assert_eq!(token,(c.chipcontrol_repr[0] as u32)|((c.chipcontrol_repr[1] as u32)<<16));
+        c.model.record_chipcontrol_read_representative_for_control(token).unwrap();
+    }
+    let (d7,bytes)=next_guest_descriptor(m,stack,0x8042_97ec,0x33,8,4);
+    verify_write32(&bytes,0x8654,token);
+    let (w7,r7)=f1_shift(m,stack,8,4,c);
+    assert_eq!(c.borrow().model.core_evidence().identity_writes,1);
+    // Next actual state is a dynamic F0 bus-control read; not part of this
+    // scoped F1 model. Do not send it or make wake/PLL status assumptions.
+    let (d8,bytes)=next_guest_descriptor(m,stack,0x8042_982c,0x36,20,6);
+    verify_header(&bytes,false,0,0,1);
+    let e=c.borrow();
+    assert_eq!(e.model.counters().words,105);
+    assert_eq!(e.model.counters().accepted_writes,9);
+    assert_eq!(e.model.counters().core_id_masked_words,1);
+    assert_eq!(e.model.counters().core_vendor_words,1);
+    assert!(e.model.core_evidence().reset_asserted);
+    assert!(!e.model.clock().availability().unwrap().ht);
+    assert_eq!(m.st.borrow().spi.tx_word_count(),162);
+    println!("modeled_native_core_reset=true masked_core_revision_stored=true callback_flag_fixture={} actual_identity_RMW=true total_F1_words=105 next_dynamic_F0_read_not_sent=true ARM_not_executed",fixture_flag);
+    vec![w1,r1,d2,w2,r2,d3,w3,r3,d4,w4,r4,d5,w5,r5,d6,w6,r6,d7,w7,r7,d8]
+}
+fn modeled_core_controls(fw:&[u8],ppm:&[u8]){
+    let normal=ClockProfile::default_reference(AvailabilityOrder::AlpBit6HtBit7,
+        Oscillator::DocumentedDefault8ms,Pll::NeverLocks);
+    let mut all=Vec::new();
+    for package in [PackageHypothesis::Package289,PackageHypothesis::Package182]{
+        for policy in [UndefinedSamplePolicy::Fixed(0),UndefinedSamplePolicy::Fixed(0xffff)]{
+            all.push(conditional_guest_prefix(fw,ppm,policy,InitialTiming::Retained16BitDelay16,
+                Some((normal,10_000,package,BackplaneScope::CoreResetAndSymbolicChipControl))));
+        }
+    }
+    // Package branch and helper flag's pure conditional may cost different
+    // instruction counts; exact each emitted command and end state tested.
+    assert_eq!(all.len(),4);
+    println!("modeled_native_core_cases=4 counts={:?}; no_executed_device_firmware_no_network",all);
+}
+
+fn modeled_f1_controls(fw:&[u8],ppm:&[u8],policies:[UndefinedSamplePolicy;4]){
+    let normal=ClockProfile::default_reference(AvailabilityOrder::AlpBit6HtBit7,
+        Oscillator::DocumentedDefault8ms,Pll::NeverLocks);
+    let mut positive=Vec::new();
+    for (i,policy) in policies.into_iter().enumerate(){
+        let timing=if i%2==0 {InitialTiming::ResetF0NoDelay}else{InitialTiming::Retained16BitDelay16};
+        positive.push(conditional_guest_prefix(fw,ppm,policy,timing,Some((normal,10_000,PackageHypothesis::Unknown,BackplaneScope::IdOnly))));
+    }
+    assert!(positive.iter().all(|p|p==&positive[0]));
+    let reverse=ClockProfile::default_reference(AvailabilityOrder::Rev8AlpBit7HtBit6,
+        Oscillator::DocumentedDefault8ms,Pll::NeverLocks);
+    let fail=ClockProfile::default_reference(AvailabilityOrder::AlpBit6HtBit7,
+        Oscillator::NeverStarts,Pll::NeverLocks);
+    let negatives=[(reverse,10_000),(fail,10_000),(normal,8_000)];
+    for (profile,elapsed) in negatives {
+        conditional_guest_prefix(fw,ppm,UndefinedSamplePolicy::Fixed(0xffff),
+            InitialTiming::Retained16BitDelay16,Some((profile,elapsed,PackageHypothesis::Unknown,BackplaneScope::IdOnly)));
+    }
+    for package in [PackageHypothesis::Package289,PackageHypothesis::Package182]{
+        let mut variant=Vec::new();
+        for policy in [UndefinedSamplePolicy::Fixed(0),UndefinedSamplePolicy::Fixed(0xffff)]{
+            variant.push(conditional_guest_prefix(fw,ppm,policy,InitialTiming::Retained16BitDelay16,
+                Some((normal,10_000,package,BackplaneScope::IdOnly))));
+        }
+        assert_eq!(variant[0],variant[1]);
+    }
+    println!("modeled_F1_native_controls_unknown_package=4_explicit_package=4_negative=3 same_unknown_counts={:?}; explicit_candidate_only_no_physical_identity_revision_or_WLAN",positive[0]);
 }
 
 fn main() {
@@ -726,6 +1018,12 @@ fn main() {
     ];
     // Select the expanded manual control alone to keep exact-owner-archive
     // runner bounded. Previous controls remain the normal default probe.
+    if std::env::var_os("RM614_MODELED_CORE_ONLY").is_some(){
+        modeled_core_controls(&fw,&ppm);return;
+    }
+    if std::env::var_os("RM614_MODELED_F1_ONLY").is_some(){
+        modeled_f1_controls(&fw,&ppm,policies);return;
+    }
     if std::env::var_os("RM614_CONDITIONAL_ONLY").is_some() {
         conditional_controls(&fw,&ppm,policies);
         return;
