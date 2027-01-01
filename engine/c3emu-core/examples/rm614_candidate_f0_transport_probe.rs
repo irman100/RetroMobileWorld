@@ -413,6 +413,80 @@ fn early_completion_control(fw:&[u8],ppm:&[u8],early_value:u32,early_status:u32,
     (dispatch,checked,result)
 }
 
+// Deliberately NOT a chip candidate: a bounded symbolic sample fixture.
+// These arbitrary test representatives are used only to verify guest
+// dataflow/control-flow independence at an unresolved physical interface.
+// Every sampled value here is test data, including undefined/extra clocks.
+// No scratch value is claimed to be a meaningful hardware status or RX packet.
+struct EarlySampleFixture {
+    policy: UndefinedSamplePolicy,
+    powered: bool,
+    selected: bool,
+    clocks: usize,
+}
+impl EarlySampleFixture {
+    fn representative(&self,index:usize)->u16 {
+        match self.policy {
+            UndefinedSamplePolicy::Fixed(word)=>word,
+            UndefinedSamplePolicy::Alternating(a,b)=>if index%2==0 {a}else{b},
+        }
+    }
+}
+struct EarlySampleAdapter(Rc<RefCell<EarlySampleFixture>>);
+impl SpiTarget for EarlySampleAdapter {
+    fn transfer_word(&mut self,_tx:u16)->Option<u16> {
+        let mut s=self.0.borrow_mut();
+        if !s.powered||!s.selected||s.clocks>=14 {return None}
+        let value=s.representative(s.clocks);
+        s.clocks+=1;
+        Some(value)
+    }
+}
+impl WlanBoardTarget for EarlySampleAdapter {
+    fn power_changed(&mut self,powered:bool) {self.0.borrow_mut().powered=powered;}
+    fn select_changed(&mut self,selected:bool) {self.0.borrow_mut().selected=selected;}
+}
+fn unresolved_early_host_control(fw:&[u8],ppm:&[u8],policy:UndefinedSamplePolicy)->(u64,u64,u64) {
+    let (mut m,stack,c)=machine(fw,ppm);
+    let init1_count=init1(&mut m,stack,&c);
+    assert_eq!(init1_count,67);
+    let (bytes,rx)=construct(&mut m,stack,false,0x9a);
+    assert_eq!(bytes.len(),20); assert_eq!(rx,8);
+    let sampler=Rc::new(RefCell::new(EarlySampleFixture{policy,powered:false,selected:false,clocks:0}));
+    m.st.borrow_mut().spi.attach_wlan_board_target(Box::new(EarlySampleAdapter(Rc::clone(&sampler))));
+    assert!(sampler.borrow().powered); assert!(!sampler.borrow().selected);
+    select(&mut m,true);
+    write_setup(&mut m,10);
+    let write=run_bounded(&mut m,0x8073_a838,0x8073_a862,"write_before_os_helper");
+    assert_eq!(sampler.borrow().clocks,10);
+    // Original TX helper discarded all ten samples, including arbitrary
+    // test representatives of the unresolved live-status/extra clocks.
+    assert_eq!(read_u32(&mut m,RX),0);
+    read_setup(&mut m,stack,4,RX);
+    let read=run_bounded(&mut m,0x8073_a6e6,0x8073_a726,"read_before_os_helper");
+    let expected:Vec<u8>=(10..14).flat_map(|i|sampler.borrow().representative(i).to_le_bytes()).collect();
+    assert_eq!(m.uc.mem_read_as_vec(RX,8).unwrap(),expected);
+    assert_eq!(sampler.borrow().clocks,14);
+    select(&mut m,false);
+    let sampled_status=u32::from_le_bytes(expected[4..8].try_into().unwrap());
+    // Independent actual original parser/state step after completed scratch
+    // polling primitives. Restore the constructor's documented post-call
+    // setting; no OS completion or physical device state is asserted.
+    write_u32(&mut m,OBJ+0x28,1);
+    m.uc.reg_write(RegisterARM::R4,OBJ+0x600).unwrap();
+    m.uc.reg_write(RegisterARM::SP,stack).unwrap();
+    let dispatch=run_bounded(&mut m,0x8042_943e,TRANSPORT_VENEER,"next_control_write");
+    assert_eq!(read_u32(&mut m,OBJ+0x700+0x30),0x12);
+    assert_eq!(read_u32(&mut m,OBJ+0x44),sampled_status);
+    assert_eq!(m.uc.reg_read(RegisterARM::R2).unwrap(),6);
+    assert_eq!(&m.uc.mem_read_as_vec(TX,5).unwrap(),&[1,0,0,0xc0,0x80]);
+    assert_eq!(m.st.borrow().spi.tx_word_count(),18);
+    // Stop before emitting any wake/configuration command. The fixture
+    // cannot produce a fifteenth sample, even if accidentally retained.
+    assert_eq!(sampler.borrow().clocks,14);
+    (write,read,dispatch)
+}
+
 fn main() {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     assert_eq!(args.len(),4,"use existing exact-owner-archive runner");
@@ -446,6 +520,16 @@ fn main() {
         early_counts.push(early_completion_control(&fw,&ppm,value,status,next));
     }
     assert!(early_counts.iter().all(|x|x.0==early_counts[0].0));
+    let policies=[
+        UndefinedSamplePolicy::Fixed(0),
+        UndefinedSamplePolicy::Fixed(0xffff),
+        UndefinedSamplePolicy::Alternating(0xaa55,0x55aa),
+        UndefinedSamplePolicy::Alternating(0x0004,0xfffb),
+    ];
+    let mut counts=Vec::new();
+    for policy in policies {counts.push(unresolved_early_host_control(&fw,&ppm,policy));}
+    assert!(counts.iter().all(|x|*x==counts[0]));
+    println!("bounded_unresolved_host_sample_controls={} actual_TX20_write_insns={} actual_RX8_read_insns={} same_next_command_dispatch_insns={} all_14_samples_test_only=true stopped_before_wake_command=true; physical_extended_clock_behavior=not_established",counts.len(),counts[0].0,counts[0].1,counts[0].2);
     println!("early_completion_control_cases={} same_next_INIT3_command=true dispatch_insns={} first_new_status_bit2_controls_return=true; scratch_only_not_bus",early_counts.len(),early_counts[0].0);
     println!("later_configured_control_TX20_write_insns={later_write} RX4_read_insns={later_read} logical_FEEDBEAD_stored=true RX4_status_stop_insns={later_status}; actual_configuration_replay=not_established");
     println!("candidate_provider_dispatch_init1={provider1} init2={provider2} remaining_read_dispatch={provider_read} manual_cs_no_intervening_deassert=true scratch_parser_early_both={first_a} later_compare_both={later_a} earlier_value_discarded=true later_value_compared=true; full_OS_provider_state=not_established");
