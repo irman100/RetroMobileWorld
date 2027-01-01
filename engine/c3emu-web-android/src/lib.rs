@@ -404,10 +404,9 @@ fn boot(e: &mut Emu) -> Result<(), String> {
     }
     m.st.borrow_mut().audio.sink = Some(e.sink.clone());
     {
-        // paced to real time (the phone sleeps at WFI while ahead of the wall clock)
+        // Boot only prepares the machine. Real-time pacing starts at the first
+        // CPU slice, so Android's post-boot audio/UI setup is not guest time.
         let mut st = m.st.borrow_mut();
-        let tick = c3emu::soc::now(&st);
-        st.soc.realtime = Some((Instant::now(), tick));
         if let Some(ep) = e.epoch {
             st.rtc.epoch = ep;
         }
@@ -487,6 +486,15 @@ pub extern "C" fn c3_boot() -> i32 {
     }
 }
 
+/// Arm pacing once, at the first CPU slice. Subsequent calls (including
+/// ordinary resume) must keep the existing anchor and pacing policy.
+fn arm_realtime_if_needed(st: &mut c3emu::machine::State, at: Instant) {
+    if st.soc.realtime.is_none() {
+        let tick = c3emu::soc::now(st);
+        st.soc.realtime = Some((at, tick));
+    }
+}
+
 /// Run for about `budget_ms`. Returns how long the page should wait before the next
 /// call (the phone is idle until then; 0 = call again soon), or -1 when the emulator
 /// stopped (reason in the result buffer).
@@ -499,6 +507,7 @@ pub extern "C" fn c3_run(budget_ms: f64) -> f64 {
                 return -1.0;
             }
             let t0 = Instant::now();
+            arm_realtime_if_needed(&mut m.st.borrow_mut(), t0);
             loop {
                 let current_icount = m.st.borrow().icount;
                 let slice_limit = current_icount.saturating_add(BUS_TRACE_SLICE_INSNS);
@@ -617,6 +626,29 @@ pub extern "C" fn c3_key_trace_stats() {
     with(|e| {
         let snapshot = e.machine.as_ref().map(|m| c3emu::keypad::trace_snapshot(&m.st.borrow()))
             .unwrap_or_else(|| r#"{"enabled":false,"rows":[]}"#.into());
+        e.result = snapshot.into_bytes();
+    });
+}
+
+/// Compact numeric performance counters. Frame serial means pixels written;
+/// panel.frames counts memory-write starts, not screen refreshes or game FPS.
+#[unsafe(no_mangle)]
+pub extern "C" fn c3_perf_stats() {
+    with(|e| {
+        let snapshot = match e.machine.as_ref() {
+            None => r#"{"running":false}"#.to_owned(),
+            Some(m) => {
+                let st = m.st.borrow();
+                let elapsed = st.soc.realtime.map(|(at, _)| at.elapsed().as_millis()).unwrap_or(0);
+                format!(
+                    r#"{{"running":{},"paceArmed":{},"paceElapsedMs":{},"guestTick":{},"catchUpTicks":{},"clockSkipTicks":{},"icount":{},"cpuTimeMs":{:.3},"wfi":{},"panelWriteStarts":{},"panelChanged":{},"panelSame":{},"pixelsWritten":{}}}"#,
+                    e.stopped.is_none(), st.soc.realtime.is_some(), elapsed,
+                    c3emu::soc::now(&st), st.soc.catch_up, st.soc.clock_skip,
+                    st.icount, st.cpu_time * 1000.0, st.soc.wfi_count,
+                    st.panel.frames, st.panel.frames_changed, st.panel.frames_same, st.panel.pixels_written
+                )
+            }
+        };
         e.result = snapshot.into_bytes();
     });
 }
@@ -1097,5 +1129,51 @@ mod android_wrapper_tests {
         assert!(trace.contains("08800063"));
         assert!(!trace.contains("0880003B"));
         assert_eq!(trace.matches("],[").count(), TRACE_TOUCH_LIMIT - 1);
+    }
+}
+
+#[cfg(test)]
+mod startup_pacing_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn startup_anchor_is_first_slice_and_subsequent_calls_do_not_reset_it() {
+        let mut s = c3emu::machine::State::default();
+        let boot_prepared = Instant::now();
+        let first_run = boot_prepared + Duration::from_millis(250);
+        assert!(s.soc.realtime.is_none());
+        arm_realtime_if_needed(&mut s, first_run);
+        assert_eq!(s.soc.realtime, Some((first_run, 0)));
+        assert_eq!(s.soc.catch_up, 0);
+        arm_realtime_if_needed(&mut s, first_run + Duration::from_secs(5));
+        assert_eq!(s.soc.realtime, Some((first_run, 0)));
+    }
+
+    #[test]
+    fn prepared_but_not_running_time_is_not_initial_guest_lag() {
+        let mut old = c3emu::machine::State::default();
+        let setup_at = Instant::now();
+        let first_run = setup_at + Duration::from_millis(250);
+        old.soc.realtime = Some((setup_at, 0));
+        let mut new = c3emu::machine::State::default();
+        arm_realtime_if_needed(&mut new, first_run);
+        // Same simulated first-run instant, one anchor accounts for host
+        // setup as elapsed guest time and one does not. No scheduler-dependent
+        // sleeps are needed to verify the actual anchor supplied to pace().
+        let old_lag = first_run.duration_since(old.soc.realtime.unwrap().0);
+        let new_lag = first_run.duration_since(new.soc.realtime.unwrap().0);
+        assert_eq!(old_lag, Duration::from_millis(250));
+        assert_eq!(new_lag, Duration::ZERO);
+        assert!(old_lag > Duration::from_millis(5));
+        assert_eq!(old_lag.as_millis() as u64 * c3emu::soc::TIMER_HZ / 1000, 1280);
+    }
+
+    #[test]
+    fn disconnected_perf_snapshot_is_valid_json_and_compact() {
+        c3_perf_stats();
+        let data = with(|e| e.result.clone());
+        assert_eq!(std::str::from_utf8(&data).unwrap(), r#"{"running":false}"#);
+        assert!(data.len() < 1024);
     }
 }

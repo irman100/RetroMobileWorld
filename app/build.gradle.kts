@@ -16,8 +16,8 @@ android {
         applicationId = "org.retromobile.world"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.4.2-c3emu-rm614-research"
+        versionCode = 7
+        versionName = "0.4.3-c3emu-rm614-research"
     }
 }
 

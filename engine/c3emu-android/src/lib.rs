@@ -230,6 +230,15 @@ pub extern "system" fn Java_org_retromobile_world_C3EmuNative_nativeKeyTraceStat
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_retromobile_world_C3EmuNative_nativePerfStats(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) -> jstring {
+    c3emu_web::c3_perf_stats();
+    make_string(env, &result_text())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_retromobile_world_C3EmuNative_nativeStats(
     env: JNIEnv<'_>,
     _receiver: JObject<'_>,

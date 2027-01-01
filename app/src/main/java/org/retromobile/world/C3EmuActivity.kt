@@ -370,6 +370,7 @@ class C3EmuActivity : Activity() {
             val result = runCatching {
                 val selection = library.selectFirmware()
                     ?: error("Импортируй Phoenix ZIP или отдельный RM-614 MCUSW.")
+                Log.i("C3EmuBoot", "startRequest persistedC=${hasPersistedCDrive()}")
                 val step = engine.boot(selection.firmware, File(filesDir, "c3emu-storage"))
                 selection to step
             }

@@ -279,6 +279,8 @@ pub struct Cpu<'a> {
     pub stat_chained: u64,
     /// Bit per 256-byte physical line some block was decoded from.
     code_lines: Vec<u64>,
+    // Only code pages that have been invalidated acquire this bounded, precise mask.
+    code_coverage: crate::fxhash::FxHashMap<u32, block::CodeCoverage>,
     /// Per physical page: bumped when code in it is overwritten.
     page_gen: Vec<u32>,
     /// Bumped to drop every block (hooks changed).
@@ -369,6 +371,7 @@ impl<'a> Cpu<'a> {
             stat_smc: 0,
             stat_chained: 0,
             code_lines: vec![0; 1 << (32 - block::LINE_BITS - 6)],
+            code_coverage: Default::default(),
             page_gen: vec![0; PAGES],
             epoch: 0,
             code_page: vec![0; PAGES],
@@ -727,11 +730,7 @@ impl<'a> Cpu<'a> {
                 RAM => {
                     let ptr = self.page_ptr(a as u32);
                     unsafe { std::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), ptr.add(off), n) };
-                    let mut l = a as u32 & !0xFF;
-                    while (l as u64) < a + n as u64 {
-                        self.smc_check(l);
-                        l += 256;
-                    }
+                    self.smc_check_range(a as u32, n);
                 }
                 UNMAPPED => return Err(uc_error::WRITE_UNMAPPED),
                 _ => {}
@@ -968,10 +967,7 @@ impl<'a> Cpu<'a> {
             let pa = e.pa | (va & 0xFFF);
             let b = v.to_le_bytes();
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), e.host.add((va & 0xFFF) as usize), size) };
-            self.smc_check(pa);
-            if size == 4 && (pa & 0xFF) > 252 {
-                self.smc_check(pa + 3);
-            }
+            self.smc_check_range(pa, size);
             return Ok(());
         }
         if e.vpn == va >> PAGE_BITS && e.perm & perm != 0 && self.sctlr & 2 == 0
