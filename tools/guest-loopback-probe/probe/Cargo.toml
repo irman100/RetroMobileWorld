@@ -1,0 +1,8 @@
+[package]
+name="guest-loopback-probe"
+version="0.1.0"
+edition="2024"
+publish=false
+[dependencies]
+c3emu={path="../../../engine/c3emu-core",default-features=false}
+fatfs={version="0.3.6",default-features=false,features=["std","alloc"]}
