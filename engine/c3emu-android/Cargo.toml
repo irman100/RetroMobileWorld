@@ -9,6 +9,9 @@ publish = false
 name = "c3emu_android"
 crate-type = ["cdylib"]
 
+[features]
+wlan-trace-research = ["c3emu-web/wlan-trace-research"]
+
 [dependencies]
 c3emu-web = { path = "../c3emu-web-android" }
 jni = "=0.21.1"

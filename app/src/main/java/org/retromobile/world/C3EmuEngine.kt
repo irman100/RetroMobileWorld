@@ -37,7 +37,32 @@ class C3EmuEngine : PhoneSystemEngine {
     private val matrixInput = C3MatrixInputQueue { index, pressed ->
         C3EmuNative.nativeKey(index, if (pressed) 1 else 0)
     }
+    @Volatile private var keyTraceRequested = false
+    private var keyTraceApplied = false
     private val realtimeLoopLock = Any()
+
+    fun setKeyTraceEnabled(enabled: Boolean) {
+        matrixInput.setTracing(enabled)
+        keyTraceRequested = enabled
+        nativeThread?.let(LockSupport::unpark)
+        Log.i("C3EmuKeys", "captureRequested=$enabled (anonymous edges only)")
+    }
+
+    fun isKeyTraceEnabled(): Boolean = keyTraceRequested
+
+    private fun syncKeyTrace() {
+        val enabled = keyTraceRequested
+        if (enabled != keyTraceApplied) {
+            C3EmuNative.nativeKeyTraceConfig(if (enabled) 1 else 0)
+            keyTraceApplied = enabled
+        }
+    }
+
+    private fun logKeyTrace() {
+        if (!keyTraceApplied) return
+        Log.i("C3EmuKeys", "host ${matrixInput.traceSnapshot()}")
+        Log.i("C3EmuKeys", "guest ${C3EmuNative.nativeKeyTraceStats()}")
+    }
     private data class HostClock(val unixSeconds: Long, val utcOffsetSeconds: Long)
     private val pendingHostClock = AtomicReference<HostClock?>(null)
     @Volatile private var realtimeLoopRequested = false
@@ -131,6 +156,7 @@ class C3EmuEngine : PhoneSystemEngine {
 
         restorePersistentStorage(persistentStorageDirectory)
         val error = C3EmuNative.nativeBoot()
+        keyTraceApplied = false
         if (error.isNotBlank()) {
             state = PhoneMachineState.FAILED
             return@onNativeThread PhoneMachineStep(state, false, false, error)
@@ -155,6 +181,7 @@ class C3EmuEngine : PhoneSystemEngine {
         // Apply host clock changes and queued key edges on the same native owner
         // thread as c3emu. No JNI call is made from Android's broadcast/UI thread.
         applyPendingHostClockSync()
+        syncKeyTrace()
         matrixInput.beginSlice()
         try {
             nextWaitMillis = C3EmuNative.nativeRun(
@@ -286,6 +313,7 @@ class C3EmuEngine : PhoneSystemEngine {
                     )
                     Log.i("C3EmuTrace", "capture=first-touch $nativeTrace")
                     Log.i("C3EmuBus", "capture=spi-mmio $nativeBusTrace")
+                    runCatching { logKeyTrace() }.onFailure { Log.w("C3EmuKeys", "snapshotFailed", it) }
                     windowStartNanos = now
                     windowCycles = 0
                     windowFrames = 0
@@ -318,6 +346,7 @@ class C3EmuEngine : PhoneSystemEngine {
                     )
                     Log.e("C3EmuTrace", "capture=first-touch $finalTrace")
                     Log.e("C3EmuBus", "capture=spi-mmio $finalBusTrace")
+                    runCatching { logKeyTrace() }.onFailure { Log.w("C3EmuKeys", "snapshotFailed", it) }
                     realtimeLoopRequested = false
                     break
                 }

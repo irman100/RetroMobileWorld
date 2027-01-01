@@ -40,14 +40,45 @@ internal class C3TouchKeyController(
     }
 }
 
-/** Android owns framework policy; raw touch vibration needs affirmative consent. */
+/** Persisted host-key vibration preference; it is never a guest OS setting. */
+internal enum class C3KeyHapticMode {
+    SYSTEM, COMPATIBLE_PULSE, OFF;
+
+    companion object {
+        fun fromPreference(value: String?): C3KeyHapticMode =
+            entries.firstOrNull { it.name == value } ?: SYSTEM
+    }
+}
+
+internal enum class C3KeyHapticResult {
+    DISABLED, LEGACY_SETTING_OFF, LEGACY_SETTING_UNKNOWN,
+    FRAMEWORK_ACCEPTED, FRAMEWORK_DECLINED,
+    RAW_REQUESTED, RAW_UNAVAILABLE, RAW_FAILED
+}
+
+/**
+ * On API 33+, the touch vibration service applies the user's current system
+ * policy; the legacy setting is deprecated and can be stale. On earlier
+ * releases raw feedback is attempted only after affirmative legacy consent.
+ * Framework acceptance means an accepted request, not measured motor motion.
+ */
 internal fun routeC3KeyHaptic(
+    mode: C3KeyHapticMode,
     viewEnabled: Boolean,
     systemEnabled: Boolean?,
+    serviceOwnsPolicy: Boolean,
     frameworkTap: () -> Boolean,
-    touchFallback: () -> Unit
-) {
-    if (!viewEnabled || systemEnabled == false) return
-    if (frameworkTap()) return
-    if (systemEnabled == true) touchFallback()
+    predefinedFallback: () -> C3KeyHapticResult,
+    compatiblePulse: () -> C3KeyHapticResult
+): C3KeyHapticResult {
+    if (!viewEnabled || mode == C3KeyHapticMode.OFF) return C3KeyHapticResult.DISABLED
+    if (!serviceOwnsPolicy && systemEnabled == false) return C3KeyHapticResult.LEGACY_SETTING_OFF
+    val rawAllowed = serviceOwnsPolicy || systemEnabled == true
+    if (mode == C3KeyHapticMode.COMPATIBLE_PULSE) {
+        // Explicit direct mode, no framework attempt and no retry after the
+        // request. This avoids the silent-but-accepted framework path on OEMs.
+        return if (rawAllowed) compatiblePulse() else C3KeyHapticResult.LEGACY_SETTING_UNKNOWN
+    }
+    if (frameworkTap()) return C3KeyHapticResult.FRAMEWORK_ACCEPTED
+    return if (rawAllowed) predefinedFallback() else C3KeyHapticResult.FRAMEWORK_DECLINED
 }

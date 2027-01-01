@@ -21,6 +21,8 @@ internal object C3EmuNative {
     external fun nativeDrainAudio(): ShortArray
     external fun nativeDrainDirtyDisks(): ByteArray
     external fun nativeKey(index: Int, down: Int)
+    external fun nativeKeyTraceConfig(enabled: Int)
+    external fun nativeKeyTraceStats(): String
     external fun nativeStats(): String
     external fun nativeTraceStats(): String
     external fun nativeBusTraceStats(): String

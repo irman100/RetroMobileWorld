@@ -8,6 +8,10 @@
 //! with c3_result_ptr / c3_result_len.
 
 mod fs;
+#[cfg(feature = "wlan-trace-research")]
+mod wlan_observer;
+#[cfg(feature = "wlan-trace-research")]
+mod fault_observer;
 
 use std::cell::RefCell;
 use std::any::Any;
@@ -52,6 +56,10 @@ struct Emu {
     bus_trace_total: u64,
     bus_trace_overwritten: u64,
     bus_trace_other_events: u64,
+    #[cfg(feature = "wlan-trace-research")]
+    wlan_observer: wlan_observer::Observer,
+    #[cfg(feature = "wlan-trace-research")]
+    fault_snapshot: Option<fault_observer::Snapshot>,
     /// Time of day for the phone's clock at boot (seconds since 2000).
     epoch: Option<u64>,
 }
@@ -406,6 +414,10 @@ fn boot(e: &mut Emu) -> Result<(), String> {
     }
     m.iolog(SPI_IOLOG_BASE, SPI_IOLOG_LENGTH)
         .map_err(|error| format!("unable to enable SPI-host MMIO trace: {error}"))?;
+    #[cfg(feature = "wlan-trace-research")]
+    for addr in wlan_observer::GPIO_ADDRESSES {
+        m.iolog(addr, 4)?;
+    }
     m.fast_start(entry);
     e.machine = Some(m);
     Ok(())
@@ -447,6 +459,11 @@ pub extern "C" fn c3_boot() -> i32 {
             e.bus_trace_total = 0;
             e.bus_trace_overwritten = 0;
             e.bus_trace_other_events = 0;
+            #[cfg(feature = "wlan-trace-research")]
+            {
+                e.wlan_observer = wlan_observer::Observer::default();
+                e.fault_snapshot = None;
+            }
             match boot(e) {
                 Ok(()) => 0,
                 Err(msg) => {
@@ -488,6 +505,8 @@ pub extern "C" fn c3_run(budget_ms: f64) -> f64 {
                 let slice_result = m.fast_slice(slice_limit);
                 {
                     let mut state = m.st.borrow_mut();
+                    #[cfg(feature = "wlan-trace-research")]
+                    e.wlan_observer.observe(&state.events);
                     collect_bus_trace_events(
                         &mut state.events,
                         &mut e.bus_trace,
@@ -583,6 +602,25 @@ pub extern "C" fn c3_key(index: u32, down: u32) {
     })
 }
 
+/// Optional keyboard timing capture; no key identities or text.
+#[unsafe(no_mangle)]
+pub extern "C" fn c3_key_trace_config(enabled: u32) {
+    with(|e| {
+        if let Some(m) = &e.machine {
+            c3emu::keypad::config_trace(&mut m.st.borrow_mut(), enabled != 0);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn c3_key_trace_stats() {
+    with(|e| {
+        let snapshot = e.machine.as_ref().map(|m| c3emu::keypad::trace_snapshot(&m.st.borrow()))
+            .unwrap_or_else(|| r#"{"enabled":false,"rows":[]}"#.into());
+        e.result = snapshot.into_bytes();
+    });
+}
+
 /// Status as JSON: {"running", "stopped", "frames", "changed", "idle", "flash_writes"}.
 #[unsafe(no_mangle)]
 pub extern "C" fn c3_stats() {
@@ -668,8 +706,34 @@ pub extern "C" fn c3_trace_stats() {
             }
             None => compact_trace_json(false, e.stopped.as_deref(), 0, 0, &[]),
         };
+        #[cfg(feature = "wlan-trace-research")]
+        let snapshot = {
+            let live = e.machine.as_ref().map(fault_observer::Snapshot::from_machine);
+            if live.is_some() {
+                e.fault_snapshot = live;
+            }
+            let progress = e.fault_snapshot.map(|s| s.json(live.is_some()))
+                .unwrap_or_else(|| "null".into());
+            append_fault_progress(snapshot, &progress)
+        };
         e.result = snapshot.into_bytes();
     })
+}
+
+#[cfg(feature = "wlan-trace-research")]
+fn append_fault_progress(mut snapshot: String, progress: &str) -> String {
+    let extra = format!(",\"faultProgress\":{progress}");
+    let omitted = ",\"faultProgressOmitted\":true";
+    if snapshot.len() + extra.len() <= TRACE_LOG_MAX_BYTES {
+        snapshot.pop();
+        snapshot.push_str(&extra);
+        snapshot.push('}');
+    } else if snapshot.len() + omitted.len() <= TRACE_LOG_MAX_BYTES {
+        snapshot.pop();
+        snapshot.push_str(omitted);
+        snapshot.push('}');
+    }
+    snapshot
 }
 
 /// Recent access-by-access transactions in the firmware-identified SPI-host range.
@@ -682,8 +746,29 @@ pub extern "C" fn c3_bus_trace_stats() {
             e.bus_trace_overwritten,
             e.bus_trace_other_events,
         );
+        #[cfg(feature = "wlan-trace-research")]
+        let snapshot = with_wlan_observation(snapshot, &e.wlan_observer);
         e.result = snapshot.into_bytes();
     })
+}
+
+#[cfg(feature = "wlan-trace-research")]
+fn with_wlan_observation(mut snapshot: String, observer: &wlan_observer::Observer) -> String {
+    // Preserve the existing SPI ring schema and Logcat budget. In the unlikely
+    // event the combined snapshot exceeds the limit, retain the original ring
+    // and report that observer rows were omitted rather than truncate JSON.
+    let extra = format!(",\"wlanObservation\":{}", observer.json());
+    let omitted = ",\"wlanObservationOmitted\":true";
+    if snapshot.len() + extra.len() <= BUS_TRACE_LOG_MAX_BYTES {
+        snapshot.pop();
+        snapshot.push_str(&extra);
+        snapshot.push('}');
+    } else if snapshot.len() + omitted.len() <= BUS_TRACE_LOG_MAX_BYTES {
+        snapshot.pop();
+        snapshot.push_str(omitted);
+        snapshot.push('}');
+    }
+    snapshot
 }
 
 /// Stop the phone (before changing its files; boot again afterwards).
@@ -898,6 +983,91 @@ mod android_wrapper_tests {
         assert!(trace.contains("\"overwritten\":13844"));
         assert!(trace.contains("\"otherEventCount\":6132"));
         assert!(trace.contains("[13867,"));
+    }
+
+    #[cfg(feature = "wlan-trace-research")]
+    #[test]
+    fn fault_progress_preserves_existing_trace_and_logcat_budget() {
+        let touches = (0..100)
+            .map(|index| c3emu::machine::Touch {
+                icount: index,
+                region: "soc",
+                op: 'R',
+                addr: 0x0880_0000 + index,
+                value: u32::MAX as u64,
+                pc: u32::MAX as u64,
+            }).collect::<Vec<_>>();
+        // Original reason has its own cap; escaped control characters exercise
+        // the fallback rather than allowing a truncated diagnostic object.
+        for reason in ["CPU exception UNDEF".to_string(), "\u{0001}".repeat(160)] {
+            let base = compact_trace_json(false, Some(&reason), u64::MAX, u64::MAX, &touches);
+            let progress = "{\"source\":\"currentBoundary\",\"instructions\":18446744073709551615}";
+            let combined = append_fault_progress(base.clone(), progress);
+            assert!(combined.starts_with(&base[..base.len()-1]));
+            assert!(combined.len() <= TRACE_LOG_MAX_BYTES);
+            assert!(combined.contains("\"faultProgress\":") || combined.contains("\"faultProgressOmitted\":true"));
+        }
+    }
+
+    #[cfg(feature = "wlan-trace-research")]
+    #[test]
+    fn wlan_observer_combined_snapshot_fits_logcat_even_with_max_values() {
+        let mut observer = wlan_observer::Observer::default();
+        let mut events = Vec::new();
+        for _ in 0..100 {
+            for (op, addr) in [
+                ("W2", 0x088D0008_u32), ("R2", 0x088D0008),
+                ("W1", 0x088D103C), ("W4", 0x088CE014),
+            ] {
+                events.push((u64::MAX, format!(
+                    "io {op} 0x{addr:08x} = 0xffffffff pc=0xffffffff"
+                )));
+            }
+        }
+        observer.observe(&events);
+        let ring = vec![(u64::MAX, "io R1 0x088d000c = 0xffffffff pc=0xffffffff".to_string()); 24];
+        let base = compact_bus_trace_json(&ring, u64::MAX, u64::MAX-24, u64::MAX);
+        let snapshot = with_wlan_observation(base.clone(), &observer);
+        assert!(snapshot.len() <= BUS_TRACE_LOG_MAX_BYTES, "{}", snapshot.len());
+        assert!(snapshot.contains("\"wlanObservation\":"));
+        assert!(snapshot.starts_with(&base[..base.len()-1]));
+        assert!(snapshot.ends_with("}}"));
+    }
+
+    #[cfg(feature = "wlan-trace-research")]
+    #[test]
+    fn wlan_logging_leaves_test_mmio_register_values_and_host_state_unchanged() {
+        fn run(observe: bool) -> (Vec<u32>, u64, u64, [u32; 2], [u32; 3]) {
+            let mut m = Machine::new(0, parse_mmio_model(MODEL).unwrap()).unwrap();
+            m.iolog(SPI_IOLOG_BASE, SPI_IOLOG_LENGTH).unwrap();
+            if observe {
+                for addr in wlan_observer::GPIO_ADDRESSES { m.iolog(addr, 4).unwrap(); }
+            }
+            let mut s = m.st.borrow_mut();
+            let mut values = Vec::new();
+            for (addr, size, val) in [
+                (0x088CE014, 4, 0x01000000),
+                (0x088CE030, 4, 0x04000000),
+                (0x088CE050, 4, 0x04000000),
+                (0x088D0004, 1, 2),
+                (0x088D103C, 1, 0x80),
+                (0x088D0008, 2, 0xA004),
+            ] {
+                c3emu::bus::write(&mut m.uc, &mut s, "soc", addr, size, val);
+                values.push(c3emu::bus::read(&mut m.uc, &mut s, "soc", addr, size));
+            }
+            values.push(c3emu::bus::read(&mut m.uc, &mut s, "soc", 0x088D000C, 1));
+            if observe {
+                let mut observer = wlan_observer::Observer::default();
+                observer.observe(&s.events);
+                assert!(observer.json().contains("\"gpio\":{\"total\":6"));
+            }
+            (values, s.spi.tx_word_count(), s.spi.rx_word_count(), s.gpio.status, s.soc.intc_raw)
+        }
+        let baseline = run(false);
+        assert_eq!(baseline, run(true));
+        assert_eq!((baseline.1, baseline.2), (1, 0));
+        assert_eq!(baseline.0.last(), Some(&2));
     }
 
     #[test]

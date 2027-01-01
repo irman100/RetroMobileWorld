@@ -1,6 +1,8 @@
 package org.retromobile.world
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -69,44 +71,63 @@ class C3DeviceView @JvmOverloads constructor(
 
     private val touchKeys = C3TouchKeyController(
         submitEdge = { key, pressed -> onMatrixKey?.invoke(key, pressed) == true },
-        onAcceptedDown = ::performKeyHaptic
+        onAcceptedDown = { performKeyHaptic() }
     )
 
-    @Suppress("DEPRECATION")
-    private fun performKeyHaptic(matrixKey: Int) {
-        if (!isHapticFeedbackEnabled) return
+    internal var keyHapticMode: C3KeyHapticMode = C3KeyHapticMode.SYSTEM
 
-        // The framework owns platform haptic policy. If the legacy setting
-        // cannot be read, it may still allow its normal feedback; raw vibration
-        // is permitted only when the setting was positively confirmed as on.
-        val systemEnabled = runCatching {
-            Settings.System.getInt(context.contentResolver,
-                Settings.System.HAPTIC_FEEDBACK_ENABLED) != 0
-        }.getOrNull()
-        routeC3KeyHaptic(isHapticFeedbackEnabled, systemEnabled,
+    @Suppress("DEPRECATION")
+    private fun legacyHapticEnabled(): Boolean? = runCatching {
+        Settings.System.getInt(context.contentResolver,
+            Settings.System.HAPTIC_FEEDBACK_ENABLED) != 0
+    }.getOrNull()
+
+    internal fun logHapticConfiguration() {
+        val vibrator = keyVibrator
+        Log.i("C3EmuHaptics", "policy=2 mode=$keyHapticMode sdk=${Build.VERSION.SDK_INT} " +
+            "legacySetting=${legacyHapticEnabled()} viewEnabled=$isHapticFeedbackEnabled " +
+            "hasVibrator=${runCatching { vibrator?.hasVibrator() }.getOrNull()} " +
+            "amplitudeControl=${runCatching { vibrator?.hasAmplitudeControl() }.getOrNull()} " +
+            "vibratePermission=${context.checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED}")
+    }
+
+    private fun performKeyHaptic() {
+        val modernPolicy = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        // API 33+ explicitly delegates touch intensity/settings to the service.
+        // Do not use its deprecated legacy flag as a gate.
+        val systemEnabled = if (modernPolicy) null else legacyHapticEnabled()
+        val result = routeC3KeyHaptic(
+            mode = keyHapticMode,
+            viewEnabled = isHapticFeedbackEnabled,
+            systemEnabled = systemEnabled,
+            serviceOwnsPolicy = modernPolicy,
             frameworkTap = {
-                val accepted = runCatching {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                }.getOrDefault(false)
-                Log.d("C3EmuHaptics", "matrixKey=$matrixKey frameworkAccepted=$accepted")
-                accepted
+                runCatching { performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+                    .onFailure { Log.w("C3EmuHaptics", "frameworkRequestFailed", it) }
+                    .getOrDefault(false)
             },
-            touchFallback = { performKeyHapticFallback(matrixKey) }
+            predefinedFallback = { requestTouchPulse(compatible = false) },
+            compatiblePulse = { requestTouchPulse(compatible = true) }
         )
+        // Do not log the guest key value: it may be private text.
+        Log.i("C3EmuHaptics", "policy=2 mode=$keyHapticMode route=$result " +
+            "legacyGate=$systemEnabled servicePolicy=$modernPolicy")
     }
 
     @Suppress("DEPRECATION")
-    private fun performKeyHapticFallback(matrixKey: Int) {
-        // Older releases of this app found that framework-only feedback was
-        // not always available on the target phone. Keep the existing normal
-        // VIBRATE permission for this fallback, but tag it as touch feedback.
-        runCatching {
-            val vibrator = keyVibrator ?: return
-            if (!vibrator.hasVibrator()) return
-            val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    private fun requestTouchPulse(compatible: Boolean): C3KeyHapticResult {
+        return runCatching {
+            val vibrator = keyVibrator ?: return C3KeyHapticResult.RAW_UNAVAILABLE
+            if (!vibrator.hasVibrator() ||
+                context.checkSelfPermission(Manifest.permission.VIBRATE) != PackageManager.PERMISSION_GRANTED
+            ) return C3KeyHapticResult.RAW_UNAVAILABLE
+            val effect = if (!compatible && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
             } else {
-                VibrationEffect.createOneShot(12L, VibrationEffect.DEFAULT_AMPLITUDE)
+                // Explicit compatibility mode uses one short on-off pulse,
+                // rather than a framework click accepted silently by some OEMs.
+                VibrationEffect.createOneShot(if (compatible) 25L else 12L,
+                    VibrationEffect.DEFAULT_AMPLITUDE)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 vibrator.vibrate(effect,
@@ -117,10 +138,10 @@ class C3DeviceView @JvmOverloads constructor(
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
                 vibrator.vibrate(effect, attributes)
             }
-            Log.d("C3EmuHaptics", "matrixKey=$matrixKey fallbackRequested=true")
+            C3KeyHapticResult.RAW_REQUESTED
         }.onFailure { error ->
-            Log.w("C3EmuHaptics", "matrixKey=$matrixKey fallbackFailed", error)
-        }
+            Log.w("C3EmuHaptics", "touchRequestFailed", error)
+        }.getOrDefault(C3KeyHapticResult.RAW_FAILED)
     }
 
     private var imageScale = 1f

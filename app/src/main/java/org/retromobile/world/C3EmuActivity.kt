@@ -14,6 +14,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -92,6 +93,8 @@ class C3EmuActivity : Activity() {
         window.navigationBarColor = Color.BLACK
         library = C3FirmwareLibrary(this)
         buildDeviceUi()
+        logBuildIdentity()
+        deviceView.logHapticConfiguration()
         registerHostClockReceiver()
         syncHostClock()
         refreshFirmwareStatus()
@@ -130,6 +133,8 @@ class C3EmuActivity : Activity() {
         }
 
         deviceView = C3DeviceView(this).apply {
+            keyHapticMode = C3KeyHapticMode.fromPreference(
+                getPreferences(MODE_PRIVATE).getString(HAPTIC_MODE_PREF, null))
             onMatrixKey = { index, pressed ->
                 engine.sendMatrixKeyAsync(index, pressed)
             }
@@ -175,6 +180,9 @@ class C3EmuActivity : Activity() {
             menu.add(Menu.NONE, MENU_IMPORT_IMAGE, Menu.NONE, "Импорт IMAGE отдельно…")
             menu.add(Menu.NONE, MENU_BOOT, Menu.NONE, "Запустить / перезапустить")
             menu.add(Menu.NONE, MENU_STOP, Menu.NONE, "Остановить и сохранить")
+            menu.add(Menu.NONE, MENU_HAPTICS, Menu.NONE, "Вибрация клавиш…")
+            menu.add(Menu.NONE, MENU_KEY_TRACE, Menu.NONE,
+                if (engine.isKeyTraceEnabled()) "Диагностика клавиш: выключить" else "Диагностика клавиш: включить")
             setOnMenuItemClickListener { item ->
                 when (item.itemId) {
                     MENU_SELECT_PHONE -> {
@@ -205,11 +213,53 @@ class C3EmuActivity : Activity() {
                         stopFirmware()
                         true
                     }
+                    MENU_HAPTICS -> {
+                        showHapticPicker()
+                        true
+                    }
+                    MENU_KEY_TRACE -> {
+                        val enable = !engine.isKeyTraceEnabled()
+                        engine.setKeyTraceEnabled(enable)
+                        showMessage(if (enable) "Диагностика включена: только время и тип событий, без текста и номеров клавиш." else "Диагностика выключена.")
+                        true
+                    }
                     else -> false
                 }
             }
             show()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun logBuildIdentity() {
+        runCatching {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
+            Log.i("C3EmuBuild", "package=$packageName version=${info.versionName} code=$code hapticPolicy=2")
+        }.onFailure { Log.w("C3EmuBuild", "hapticPolicy=2 versionUnavailable", it) }
+    }
+
+    private fun showHapticPicker() {
+        val modes = C3KeyHapticMode.entries
+        val labels = arrayOf(
+            "Системная тактильная отдача",
+            "Совместимый короткий импульс",
+            "Выключено"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Вибрация физических клавиш")
+            .setSingleChoiceItems(labels, modes.indexOf(deviceView.keyHapticMode)) { dialog, which ->
+                val mode = modes[which]
+                deviceView.keyHapticMode = mode
+                getPreferences(MODE_PRIVATE).edit().putString(HAPTIC_MODE_PREF, mode.name).apply()
+                deviceView.logHapticConfiguration()
+                dialog.dismiss()
+                if (mode == C3KeyHapticMode.COMPATIBLE_PULSE) {
+                    showMessage("Включи тактильную отдачу в настройках Android и проверь любую клавишу Nokia.")
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun showPhonePicker() {
@@ -594,6 +644,9 @@ class C3EmuActivity : Activity() {
         private const val MENU_IMPORT_IMAGE = 4
         private const val MENU_BOOT = 5
         private const val MENU_STOP = 6
+        private const val MENU_HAPTICS = 8
+        private const val MENU_KEY_TRACE = 9
+        private const val HAPTIC_MODE_PREF = "c3_key_haptic_mode"
         // c3emu upstream web runner uses a 16 ms slice.
         private const val CPU_BUDGET_MICROS = 16_000L
     }

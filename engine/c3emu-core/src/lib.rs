@@ -18,6 +18,7 @@ pub mod dsp;
 pub mod fpsx;
 pub mod fxhash;
 pub mod gpio;
+pub mod gspi_header;
 pub mod gptimer;
 pub mod i2c;
 pub mod isi;

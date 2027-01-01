@@ -34,6 +34,44 @@ pub struct KeypadState {
     taps: Vec<(u32, u64, u8)>,
     /// Reads of the key state by the OS (its scans).
     scans: u64,
+    trace_enabled: bool,
+    trace_total: u64,
+    trace: VecDeque<KeyTraceEvent>,
+}
+
+/// Opt-in timing diagnostic; never stores the guest key identity or text.
+struct KeyTraceEvent {
+    tick: u32,
+    scans: u64,
+    icount: u64,
+    event: &'static str,
+}
+
+fn trace(s: &mut State, event: &'static str) {
+    if !s.keypad.trace_enabled { return; }
+    let row = KeyTraceEvent {
+        tick: crate::soc::now(s), scans: s.keypad.scans, icount: s.icount, event,
+    };
+    s.keypad.trace_total = s.keypad.trace_total.saturating_add(1);
+    if s.keypad.trace.len() == 24 { s.keypad.trace.pop_front(); }
+    s.keypad.trace.push_back(row);
+}
+
+pub fn config_trace(s: &mut State, enabled: bool) {
+    if s.keypad.trace_enabled != enabled {
+        s.keypad.trace_enabled = enabled;
+        s.keypad.trace_total = 0;
+        s.keypad.trace.clear();
+    }
+}
+
+/// Rows: [guest tick (5120Hz), guest scans, guest instruction count, event].
+pub fn trace_snapshot(s: &State) -> String {
+    let rows = s.keypad.trace.iter().map(|r|
+        format!(r#"[{},{},{},"{}"]"#, r.tick, r.scans, r.icount, r.event))
+        .collect::<Vec<_>>().join(",");
+    format!(r#"{{"enabled":{},"total":{},"changes":{},"scans":{},"rows":[{}]}}"#,
+        s.keypad.trace_enabled, s.keypad.trace_total, s.keypad.changes, s.keypad.scans, rows)
 }
 
 pub fn read(s: &mut State, addr: u64) -> Option<u32> {
@@ -53,6 +91,7 @@ pub const POWER_KEY: u8 = 255;
 /// Press or release key `key` (row * 8 + column, or POWER_KEY).
 pub fn set_key(s: &mut State, key: u8, down: bool) {
     if key == POWER_KEY {
+        trace(s, if down { "power_down" } else { "power_up" });
         return crate::i2c::power_key(s, down);
     }
     let bit = 1u64 << (key & 63);
@@ -64,6 +103,7 @@ pub fn set_key(s: &mut State, key: u8, down: bool) {
     }
     if s.keypad.pressed != was {
         s.keypad.changes += 1;
+        trace(s, if down { "matrix_down" } else { "matrix_up" });
         s.soc.intc_raw[0] |= 1 << KPD_IRQ;
         s.event(format!("key {key} {}", if down { "down" } else { "up" }));
     }
@@ -104,11 +144,14 @@ fn ms_ticks(ms: u64) -> u32 {
 
 /// A key of the host (PC keyboard, mouse) went down. Auto-repeat is ignored.
 pub fn host_down(s: &mut State, key: u8) {
+    trace(s, "jni_down");
     if s.keypad.host_down.contains_key(&key) {
+        trace(s, "ignored_down");
         return;
     }
     if s.keypad.taps.iter().any(|t| t.2 == key) {
         s.keypad.taps.retain(|t| t.2 != key);
+        trace(s, "tap_cancelled");
         set_key(s, key, false); // the previous tap of this key ends now
     }
     let at = (crate::soc::now(s), s.keypad.scans);
@@ -121,10 +164,16 @@ pub fn host_down(s: &mut State, key: u8) {
 /// never seen as held, or twice, even when the emulator lags. Otherwise a long press,
 /// released now.
 pub fn host_up(s: &mut State, key: u8) {
-    let Some((t, scans)) = s.keypad.host_down.remove(&key) else { return };
+    trace(s, "jni_up");
+    let Some((t, scans)) = s.keypad.host_down.remove(&key) else {
+        trace(s, "ignored_up");
+        return
+    };
     if crate::soc::now(s).wrapping_sub(t) < ms_ticks(TAP_MS) {
+        trace(s, "tap_release_deferred");
         s.keypad.taps.push((t.wrapping_add(ms_ticks(TAP_MIN_MS)), scans, key));
     } else {
+        trace(s, "long_press_release");
         set_key(s, key, false);
     }
 }
@@ -144,6 +193,7 @@ pub fn tick(s: &mut State) {
         if !due.is_empty() {
             s.keypad.taps.retain(|t| !due.contains(&t.2));
             for k in due {
+                trace(s, "tap_release_due");
                 set_key(s, k, false);
             }
         }
@@ -169,4 +219,31 @@ pub fn tick(s: &mut State) {
 pub fn next_deadline(s: &State) -> Option<u32> {
     let n = crate::soc::now(s);
     s.keypad.releases.iter().map(|r| r.0).chain(s.keypad.taps.iter().map(|t| t.0)).min_by_key(|&t| t.wrapping_sub(n))
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn trace_is_optional_bounded_and_records_native_vs_matrix_edges() {
+        let mut s = State::default();
+        host_down(&mut s, 56);
+        host_up(&mut s, 56);
+        assert!(s.keypad.trace.is_empty());
+        config_trace(&mut s, true);
+        host_down(&mut s, 56);
+        host_down(&mut s, 56);
+        host_up(&mut s, 56);
+        let names: Vec<_> = s.keypad.trace.iter().map(|r| r.event).collect();
+        assert_eq!(names, ["jni_down", "tap_cancelled", "matrix_up", "matrix_down",
+                           "jni_down", "ignored_down", "jni_up", "tap_release_deferred"]);
+        for _ in 0..40 { host_up(&mut s, 56); }
+        assert_eq!(s.keypad.trace.len(), 24);
+        assert!(s.keypad.trace_total > 24);
+        let parsed: serde_json::Value = serde_json::from_str(&trace_snapshot(&s)).unwrap();
+        assert_eq!(parsed["rows"].as_array().unwrap().len(), 24);
+        config_trace(&mut s, false);
+        assert!(s.keypad.trace.is_empty());
+    }
 }

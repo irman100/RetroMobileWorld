@@ -212,6 +212,24 @@ pub extern "system" fn Java_org_retromobile_world_C3EmuNative_nativeKey(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_retromobile_world_C3EmuNative_nativeKeyTraceConfig(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    enabled: jint,
+) {
+    c3emu_web::c3_key_trace_config(if enabled == 0 { 0 } else { 1 });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_retromobile_world_C3EmuNative_nativeKeyTraceStats(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) -> jstring {
+    c3emu_web::c3_key_trace_stats();
+    make_string(env, &result_text())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_retromobile_world_C3EmuNative_nativeStats(
     env: JNIEnv<'_>,
     _receiver: JObject<'_>,

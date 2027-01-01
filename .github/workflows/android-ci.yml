@@ -14,6 +14,11 @@ concurrency:
   group: android-ci-c3emu-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The passive WLAN observer is intentionally enabled only for dedicated
+# research branches. Stable/default JNI remains feature-disabled.
+env:
+  C3EMU_WLAN_TRACE_RESEARCH: ${{ (startsWith(github.ref_name, 'feature/rm614-research-') || startsWith(github.head_ref, 'feature/rm614-research-')) && 'true' || 'false' }}
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
@@ -72,15 +77,25 @@ jobs:
         working-directory: engine/c3emu-web-android
         run: cargo test
 
+      - name: Test passive WLAN/stop observer (research branches only)
+        if: env.C3EMU_WLAN_TRACE_RESEARCH == 'true'
+        working-directory: engine/c3emu-web-android
+        run: cargo test --features wlan-trace-research
+
       - name: Build c3emu JNI libraries for Android ABIs
         working-directory: engine/c3emu-android
         run: |
+          features=()
+          if [[ "$C3EMU_WLAN_TRACE_RESEARCH" == "true" ]]; then
+            features+=(--features wlan-trace-research)
+          fi
+          echo "WLAN research observer: $C3EMU_WLAN_TRACE_RESEARCH"
           cargo ndk \
             -t arm64-v8a \
             -t armeabi-v7a \
             -t x86_64 \
             -o ../../app/src/main/jniLibs \
-            build --release
+            build --release "${features[@]}"
           test -s ../../app/src/main/jniLibs/arm64-v8a/libc3emu_android.so
           test -s ../../app/src/main/jniLibs/armeabi-v7a/libc3emu_android.so
           test -s ../../app/src/main/jniLibs/x86_64/libc3emu_android.so
@@ -126,7 +141,7 @@ jobs:
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: retro-mobile-world-c3emu-debug
+          name: ${{ env.C3EMU_WLAN_TRACE_RESEARCH == 'true' && 'retro-mobile-world-c3emu-research-debug' || 'retro-mobile-world-c3emu-debug' }}
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14

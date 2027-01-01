@@ -78,23 +78,64 @@ class C3TouchKeyControllerTest {
         assertEquals(emptyList<Int>(), c.taps)
     }
 
-    @Test fun frameworkAcceptanceNeverTriggersFallback() {
+    private class HapticCapture {
         val calls = mutableListOf<String>()
-        routeC3KeyHaptic(true, true, { calls.add("framework"); true }, { calls.add("fallback") })
-        assertEquals(listOf("framework"), calls)
+        var frameworkAccepted = true
+        fun route(
+            mode: C3KeyHapticMode = C3KeyHapticMode.SYSTEM,
+            view: Boolean = true, system: Boolean? = true, modern: Boolean = false
+        ) = routeC3KeyHaptic(mode, view, system, modern,
+            { calls.add("framework"); frameworkAccepted },
+            { calls.add("fallback"); C3KeyHapticResult.RAW_REQUESTED },
+            { calls.add("pulse"); C3KeyHapticResult.RAW_REQUESTED })
     }
 
-    @Test fun directFallbackRequiresConfirmedPreferenceAndFrameworkDecline() {
-        val calls = mutableListOf<String>()
-        fun route(view: Boolean, system: Boolean?) = routeC3KeyHaptic(view, system,
-            { calls.add("framework"); false }, { calls.add("fallback") })
-        route(false, true)
-        route(true, false)
-        assertEquals(emptyList<String>(), calls)
-        route(true, null)
-        assertEquals(listOf("framework"), calls)
-        calls.clear()
-        route(true, true)
-        assertEquals(listOf("framework", "fallback"), calls)
+    @Test fun frameworkAcceptanceNeverTriggersFallback() {
+        val c = HapticCapture()
+        assertEquals(C3KeyHapticResult.FRAMEWORK_ACCEPTED, c.route())
+        assertEquals(listOf("framework"), c.calls)
+    }
+
+    @Test fun legacyFallbackRequiresConfirmedPreferenceAndFrameworkDecline() {
+        val c = HapticCapture()
+        c.frameworkAccepted = false
+        assertEquals(C3KeyHapticResult.DISABLED, c.route(view = false))
+        assertEquals(C3KeyHapticResult.LEGACY_SETTING_OFF, c.route(system = false))
+        assertEquals(emptyList<String>(), c.calls)
+        assertEquals(C3KeyHapticResult.FRAMEWORK_DECLINED, c.route(system = null))
+        assertEquals(listOf("framework"), c.calls)
+        c.calls.clear()
+        assertEquals(C3KeyHapticResult.RAW_REQUESTED, c.route())
+        assertEquals(listOf("framework", "fallback"), c.calls)
+    }
+
+    @Test fun compatibleModeRequestsExactlyOnePulseWithoutFrameworkAndNeverOverridesLegacyOff() {
+        val c = HapticCapture()
+        val mode = C3KeyHapticMode.COMPATIBLE_PULSE
+        assertEquals(C3KeyHapticResult.LEGACY_SETTING_OFF, c.route(mode, system = false))
+        assertEquals(C3KeyHapticResult.LEGACY_SETTING_UNKNOWN, c.route(mode, system = null))
+        assertEquals(emptyList<String>(), c.calls)
+        assertEquals(C3KeyHapticResult.RAW_REQUESTED, c.route(mode))
+        assertEquals(listOf("pulse"), c.calls)
+    }
+
+    @Test fun modernServiceAppliesPolicyInsteadOfDeprecatedFlagAndOffNeverRequests() {
+        val c = HapticCapture()
+        assertEquals(C3KeyHapticResult.DISABLED, c.route(C3KeyHapticMode.OFF, modern = true))
+        assertEquals(emptyList<String>(), c.calls)
+        assertEquals(C3KeyHapticResult.RAW_REQUESTED,
+            c.route(C3KeyHapticMode.COMPATIBLE_PULSE, system = false, modern = true))
+        assertEquals(listOf("pulse"), c.calls)
+        c.calls.clear()
+        c.frameworkAccepted = false
+        assertEquals(C3KeyHapticResult.RAW_REQUESTED, c.route(system = false, modern = true))
+        assertEquals(listOf("framework", "fallback"), c.calls)
+    }
+
+    @Test fun persistedPreferenceDefaultsSafely() {
+        assertEquals(C3KeyHapticMode.SYSTEM, C3KeyHapticMode.fromPreference(null))
+        assertEquals(C3KeyHapticMode.SYSTEM, C3KeyHapticMode.fromPreference("unknown"))
+        assertEquals(C3KeyHapticMode.COMPATIBLE_PULSE, C3KeyHapticMode.fromPreference("COMPATIBLE_PULSE"))
+        assertEquals(C3KeyHapticMode.OFF, C3KeyHapticMode.fromPreference("OFF"))
     }
 }
