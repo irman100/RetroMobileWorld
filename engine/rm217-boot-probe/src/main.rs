@@ -92,6 +92,22 @@ const BSE_SLOT_TABLE_BYTES: u32 = BSE_SLOT_COUNT * BSE_SLOT_BYTES;
 const RM217_SDRAM_BASE: u32 = 0x1000_0000;
 const RM217_SDRAM_SIZE: u32 = 0x0100_0000;
 
+// RM-217 07.30 NOLO initializes an XTI-related block at 0x20050000.
+// PRIMAPP independently uses the same three register offsets; MCUSW and
+// UPDAPP poll bit 1 of offset +0x14 via the physical or BSE alias view.
+// This is an evidence label ONLY. Register resets, side effects and status
+// meanings have not been established. Do not accept or emulate a transaction
+// on that basis, and do not turn this window into generic RAM.
+fn rm217_mmio_evidence_label(address: u64) -> Option<&'static str> {
+    match address {
+        0x2005_0004 | 0x2005_0008 | 0x2005_0010 =>
+            Some("XTI-related initialization register; semantics unverified"),
+        0x2005_0014 | 0xFFD5_0014 =>
+            Some("XTI-related polled register; semantics unverified"),
+        _ => None,
+    }
+}
+
 const BOOT_TAGS_ADDR: u32 = 0x0800_6000;
 const IMAGE_TABLE_ADDR: u32 = 0x0800_6400;
 /// NOLO's own image lookup reads this base from its global at 0x080006A0.
@@ -1212,6 +1228,9 @@ fn run_probe(options: Options) -> Result<(), Box<dyn Error>> {
             // A missing decoder is a bus fault, not a request to invent a RAM page.
             // Keep unknown ASIC/MMIO accesses visible until an explicit device model
             // implements their register semantics.
+            if let Some(evidence) = rm217_mmio_evidence_label(address) {
+                println!("  [RM-217 MMIO evidence] {evidence}; decoder still missing");
+            }
             println!(
                 "  [unmapped bus fault] no RM-217 device decoder for {operation} at 0x{address:08X}; stopping"
             );
@@ -1863,8 +1882,19 @@ fn run_probe(options: Options) -> Result<(), Box<dyn Error>> {
                 if count < 256 {
                     asic_register_read_count.set(count + 1);
                     let pc = cpu.reg_read(RegisterARM::PC).unwrap_or(0);
+                    let r0 = cpu.reg_read(RegisterARM::R0).unwrap_or(0);
+                    let r1 = cpu.reg_read(RegisterARM::R1).unwrap_or(0);
+                    let r2 = cpu.reg_read(RegisterARM::R2).unwrap_or(0);
+                    let r3 = cpu.reg_read(RegisterARM::R3).unwrap_or(0);
+                    let r4 = cpu.reg_read(RegisterARM::R4).unwrap_or(0);
+                    let r5 = cpu.reg_read(RegisterARM::R5).unwrap_or(0);
+                    let r6 = cpu.reg_read(RegisterARM::R6).unwrap_or(0);
+                    let r7 = cpu.reg_read(RegisterARM::R7).unwrap_or(0);
+                    let sp = cpu.reg_read(RegisterARM::SP).unwrap_or(0);
+                    let lr = cpu.reg_read(RegisterARM::LR).unwrap_or(0);
+                    let cpsr = cpu.reg_read(RegisterARM::CPSR).unwrap_or(0);
                     println!(
-                        "  [ASIC-read {count:03}] addr=0x{address:08X} size={size} value=0x{value:X} pc=0x{pc:08X}"
+                        "  [ASIC-read {count:03}] addr=0x{address:08X} size={size} value=0x{value:X} pc=0x{pc:08X} r0=0x{r0:08X} r1=0x{r1:08X} r2=0x{r2:08X} r3=0x{r3:08X} r4=0x{r4:08X} r5=0x{r5:08X} r6=0x{r6:08X} r7=0x{r7:08X} sp=0x{sp:08X} lr=0x{lr:08X} cpsr=0x{cpsr:08X}"
                     );
                 }
                 true
@@ -1886,8 +1916,19 @@ fn run_probe(options: Options) -> Result<(), Box<dyn Error>> {
                 if count < 160 {
                     asic_register_access_count.set(count + 1);
                     let pc = cpu.reg_read(RegisterARM::PC).unwrap_or(0);
+                    let r0 = cpu.reg_read(RegisterARM::R0).unwrap_or(0);
+                    let r1 = cpu.reg_read(RegisterARM::R1).unwrap_or(0);
+                    let r2 = cpu.reg_read(RegisterARM::R2).unwrap_or(0);
+                    let r3 = cpu.reg_read(RegisterARM::R3).unwrap_or(0);
+                    let r4 = cpu.reg_read(RegisterARM::R4).unwrap_or(0);
+                    let r5 = cpu.reg_read(RegisterARM::R5).unwrap_or(0);
+                    let r6 = cpu.reg_read(RegisterARM::R6).unwrap_or(0);
+                    let r7 = cpu.reg_read(RegisterARM::R7).unwrap_or(0);
+                    let sp = cpu.reg_read(RegisterARM::SP).unwrap_or(0);
+                    let lr = cpu.reg_read(RegisterARM::LR).unwrap_or(0);
+                    let cpsr = cpu.reg_read(RegisterARM::CPSR).unwrap_or(0);
                     println!(
-                        "  [ASIC-write {count:03}] addr=0x{address:08X} size={size} value=0x{value:X} pc=0x{pc:08X}"
+                        "  [ASIC-write {count:03}] addr=0x{address:08X} size={size} value=0x{value:X} pc=0x{pc:08X} r0=0x{r0:08X} r1=0x{r1:08X} r2=0x{r2:08X} r3=0x{r3:08X} r4=0x{r4:08X} r5=0x{r5:08X} r6=0x{r6:08X} r7=0x{r7:08X} sp=0x{sp:08X} lr=0x{lr:08X} cpsr=0x{cpsr:08X}"
                     );
                 }
                 true
@@ -2076,6 +2117,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xti_evidence_labels_only_observed_offsets_and_no_other_device() {
+        for address in [0x2005_0004, 0x2005_0008, 0x2005_0010,
+                        0x2005_0014, 0xFFD5_0014] {
+            let label = rm217_mmio_evidence_label(address).unwrap();
+            assert!(label.contains("XTI-related"));
+            assert!(label.contains("unverified"));
+        }
+        for address in [0x2005_0000, 0x2005_000C, 0xFFD5_0004,
+                        0x2003_2D14, 0x201E_F000] {
+            assert_eq!(rm217_mmio_evidence_label(address), None);
+        }
+    }
 
     #[test]
     fn capstone_decodes_little_endian_thumb_instructions() {
