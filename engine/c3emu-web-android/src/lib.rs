@@ -10,6 +10,8 @@
 mod fs;
 #[cfg(feature = "wlan-trace-research")]
 mod wlan_observer;
+#[cfg(feature = "wlan-trace-research")]
+mod fault_observer;
 
 use std::cell::RefCell;
 use std::any::Any;
@@ -56,6 +58,8 @@ struct Emu {
     bus_trace_other_events: u64,
     #[cfg(feature = "wlan-trace-research")]
     wlan_observer: wlan_observer::Observer,
+    #[cfg(feature = "wlan-trace-research")]
+    fault_snapshot: Option<fault_observer::Snapshot>,
     /// Time of day for the phone's clock at boot (seconds since 2000).
     epoch: Option<u64>,
 }
@@ -456,7 +460,10 @@ pub extern "C" fn c3_boot() -> i32 {
             e.bus_trace_overwritten = 0;
             e.bus_trace_other_events = 0;
             #[cfg(feature = "wlan-trace-research")]
-            { e.wlan_observer = wlan_observer::Observer::default(); }
+            {
+                e.wlan_observer = wlan_observer::Observer::default();
+                e.fault_snapshot = None;
+            }
             match boot(e) {
                 Ok(()) => 0,
                 Err(msg) => {
@@ -680,8 +687,34 @@ pub extern "C" fn c3_trace_stats() {
             }
             None => compact_trace_json(false, e.stopped.as_deref(), 0, 0, &[]),
         };
+        #[cfg(feature = "wlan-trace-research")]
+        let snapshot = {
+            let live = e.machine.as_ref().map(fault_observer::Snapshot::from_machine);
+            if live.is_some() {
+                e.fault_snapshot = live;
+            }
+            let progress = e.fault_snapshot.map(|s| s.json(live.is_some()))
+                .unwrap_or_else(|| "null".into());
+            append_fault_progress(snapshot, &progress)
+        };
         e.result = snapshot.into_bytes();
     })
+}
+
+#[cfg(feature = "wlan-trace-research")]
+fn append_fault_progress(mut snapshot: String, progress: &str) -> String {
+    let extra = format!(",\"faultProgress\":{progress}");
+    let omitted = ",\"faultProgressOmitted\":true";
+    if snapshot.len() + extra.len() <= TRACE_LOG_MAX_BYTES {
+        snapshot.pop();
+        snapshot.push_str(&extra);
+        snapshot.push('}');
+    } else if snapshot.len() + omitted.len() <= TRACE_LOG_MAX_BYTES {
+        snapshot.pop();
+        snapshot.push_str(omitted);
+        snapshot.push('}');
+    }
+    snapshot
 }
 
 /// Recent access-by-access transactions in the firmware-identified SPI-host range.
@@ -931,6 +964,30 @@ mod android_wrapper_tests {
         assert!(trace.contains("\"overwritten\":13844"));
         assert!(trace.contains("\"otherEventCount\":6132"));
         assert!(trace.contains("[13867,"));
+    }
+
+    #[cfg(feature = "wlan-trace-research")]
+    #[test]
+    fn fault_progress_preserves_existing_trace_and_logcat_budget() {
+        let touches = (0..100)
+            .map(|index| c3emu::machine::Touch {
+                icount: index,
+                region: "soc",
+                op: 'R',
+                addr: 0x0880_0000 + index,
+                value: u32::MAX as u64,
+                pc: u32::MAX as u64,
+            }).collect::<Vec<_>>();
+        // Original reason has its own cap; escaped control characters exercise
+        // the fallback rather than allowing a truncated diagnostic object.
+        for reason in ["CPU exception UNDEF".to_string(), "\u{0001}".repeat(160)] {
+            let base = compact_trace_json(false, Some(&reason), u64::MAX, u64::MAX, &touches);
+            let progress = "{\"source\":\"currentBoundary\",\"instructions\":18446744073709551615}";
+            let combined = append_fault_progress(base.clone(), progress);
+            assert!(combined.starts_with(&base[..base.len()-1]));
+            assert!(combined.len() <= TRACE_LOG_MAX_BYTES);
+            assert!(combined.contains("\"faultProgress\":") || combined.contains("\"faultProgressOmitted\":true"));
+        }
     }
 
     #[cfg(feature = "wlan-trace-research")]
