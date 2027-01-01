@@ -7,11 +7,11 @@
 //!
 //! Confirmed by RM-614 MCUSW 08.71:
 //! - 0x088D0008 is accessed as a 16-bit data/FIFO port;
-//! - 0x088D000C is read as a byte; bit 2 is tested before a write to +0x08,
-//!   and bit 3 is tested before reading a returned halfword from +0x08;
+//! - 0x088D000C is read as a byte; bit 1 is tested before a write to +0x08,
+//!   and bit 2 is tested before reading a returned halfword from +0x08;
 //! - 0x088D0004 is changed by SPI_Set_Master_Mode (bit 1 is enabled);
 //! - 0x088D0010 is written with 2 by SPI_Set_Clock;
-//! - 0x088D0018 bit 7 is checked as RxFIFO overrun;
+//! - 0x088D0018 bit 0 is checked as RxFIFO overrun;
 //! - writing 1 to 0x088D0020 follows the overrun check.
 //!
 //! FIFO depth, clock timing, most control bits and reset defaults are not yet
@@ -31,9 +31,15 @@ const ERROR_STATUS: u64 = SPI_BASE + 0x18;
 const ERROR_CLEAR: u64 = SPI_BASE + 0x20;
 const CONFIG24: u64 = SPI_BASE + 0x24;
 
-const STATUS_TX_READY: u8 = 1 << 2;
-const STATUS_RX_READY: u8 = 1 << 3;
-const ERROR_RX_OVERRUN: u8 = 1 << 7;
+// Thumb LSLS puts source bit (31 - shift) in N, not (32 - shift).
+// MCUSW 08.71: TX check PC 0x8073A83A uses shift 30; RX check
+// PC 0x8073A854 and FIFO drain PC 0x8072BB4E use shift 29.
+// The prior 0x04 TX-only status caused the guest drain helper to see
+// RX-ready forever while reading an empty FIFO. The error helper at
+// PC 0x8072BB2E uses shift 31 then BEQ, i.e. tests source bit zero.
+const STATUS_TX_READY: u8 = 1 << 1;
+const STATUS_RX_READY: u8 = 1 << 2;
+const ERROR_RX_OVERRUN: u8 = 1 << 0;
 const MASTER_ENABLE: u8 = 1 << 1;
 const CLEAR_RX_OVERRUN: u8 = 1 << 0;
 
@@ -205,6 +211,52 @@ mod tests {
         assert_eq!(spi.tx_word_count(), 1);
         assert_eq!(read(&mut spi, STATUS, 1), Some(STATUS_TX_READY as u32));
         assert_eq!(spi.rx_word_count(), 0);
+    }
+
+    // Use literal shift counts and expected byte values from the firmware
+    // contract, not the model constants, to detect an incorrect bit assignment.
+    fn thumb_negative(value: u32, shift: u32) -> bool {
+        value.wrapping_shl(shift) & 0x8000_0000 != 0
+    }
+
+    #[test]
+    fn rm614_tx_only_status_does_not_enter_rx_fifo_drain_loop() {
+        let mut spi = SpiHost::default();
+        write(&mut spi, CONTROL, 1, 0x02);
+        let status = read(&mut spi, STATUS, 1).unwrap();
+        assert_eq!(status, 0x02);
+        assert!(thumb_negative(status, 30), "TX-ready must exit BPL polling");
+        assert!(!thumb_negative(status, 29), "empty RX must not branch BMI");
+        // The historic capture's value 0x04 triggered exactly the wrong branch.
+        assert!(!thumb_negative(0x04, 30));
+        assert!(thumb_negative(0x04, 29));
+        assert_eq!(spi.rx_word_count(), 0);
+    }
+
+    #[test]
+    fn rm614_rx_fifo_drain_exits_after_consuming_actual_word() {
+        let mut spi = SpiHost::default();
+        spi.attach_target(Box::new(EchoTarget));
+        write(&mut spi, CONTROL, 1, 0x02);
+        write(&mut spi, DATA, 2, 0x1234);
+        let status = read(&mut spi, STATUS, 1).unwrap();
+        assert_eq!(status, 0x06);
+        assert!(thumb_negative(status, 29));
+        assert_eq!(read(&mut spi, DATA, 2), Some(0xB76E));
+        assert_eq!(read(&mut spi, STATUS, 1), Some(0x02));
+        assert!(!thumb_negative(read(&mut spi, STATUS, 1).unwrap(), 29));
+    }
+
+    #[test]
+    fn rm614_overrun_check_tests_bit_zero_via_thumb_zero_flag() {
+        let mut spi = SpiHost::default();
+        spi.rx_overrun = true;
+        let status = read(&mut spi, ERROR_STATUS, 1).unwrap();
+        assert_eq!(status, 0x01);
+        assert_ne!(status.wrapping_shl(31), 0);
+        assert_eq!(0x80u32.wrapping_shl(31), 0);
+        write(&mut spi, ERROR_CLEAR, 1, 1);
+        assert_eq!(read(&mut spi, ERROR_STATUS, 1), Some(0));
     }
 
     #[test]

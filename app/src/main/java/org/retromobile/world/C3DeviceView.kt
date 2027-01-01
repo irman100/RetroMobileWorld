@@ -8,9 +8,12 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.media.AudioAttributes
 import android.os.Build
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.util.AttributeSet
 import android.util.Log
@@ -57,62 +60,66 @@ class C3DeviceView @JvmOverloads constructor(
     private val lcdLock = Any()
     private val lcdMatrix = Matrix()
     private val displayPath = Path()
-    private val keyVibrator =
+    @Suppress("DEPRECATION")
+    private val keyVibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+    } else {
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-
-    private val keyPressLedger = C3KeyPressLedger { key, pressed ->
-        // Only a new key-down edge produces haptics; releases and duplicate
-        // pointers remain silent. Use the platform click effect, with a short
-        // one-shot fallback on Android versions before predefined effects.
-        if (pressed) performKeyHaptic(key)
-        onMatrixKey?.invoke(key, pressed)
     }
+
+    private val touchKeys = C3TouchKeyController(
+        submitEdge = { key, pressed -> onMatrixKey?.invoke(key, pressed) == true },
+        onAcceptedDown = ::performKeyHaptic
+    )
 
     @Suppress("DEPRECATION")
     private fun performKeyHaptic(matrixKey: Int) {
-        if (!isHapticFeedbackEnabled) {
-            Log.d("C3EmuHaptics", "matrixKey=$matrixKey skipped=view-disabled")
-            return
-        }
+        if (!isHapticFeedbackEnabled) return
 
+        // The framework owns platform haptic policy. If the legacy setting
+        // cannot be read, it may still allow its normal feedback; raw vibration
+        // is permitted only when the setting was positively confirmed as on.
         val systemEnabled = runCatching {
-            Settings.System.getInt(
-                context.contentResolver,
-                Settings.System.HAPTIC_FEEDBACK_ENABLED,
-                1
-            ) != 0
-        }.getOrDefault(true)
-        if (!systemEnabled) {
-            Log.d("C3EmuHaptics", "matrixKey=$matrixKey skipped=system-disabled")
-            return
-        }
+            Settings.System.getInt(context.contentResolver,
+                Settings.System.HAPTIC_FEEDBACK_ENABLED) != 0
+        }.getOrNull()
+        routeC3KeyHaptic(isHapticFeedbackEnabled, systemEnabled,
+            frameworkTap = {
+                val accepted = runCatching {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                }.getOrDefault(false)
+                Log.d("C3EmuHaptics", "matrixKey=$matrixKey frameworkAccepted=$accepted")
+                accepted
+            },
+            touchFallback = { performKeyHapticFallback(matrixKey) }
+        )
+    }
 
-        val deviceVibrator = keyVibrator
-        if (deviceVibrator == null || !deviceVibrator.hasVibrator()) {
-            val accepted = performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            Log.i(
-                "C3EmuHaptics",
-                "matrixKey=$matrixKey vibratorAvailable=false frameworkAccepted=$accepted"
-            )
-            return
-        }
-
+    @Suppress("DEPRECATION")
+    private fun performKeyHapticFallback(matrixKey: Int) {
+        // Older releases of this app found that framework-only feedback was
+        // not always available on the target phone. Keep the existing normal
+        // VIBRATE permission for this fallback, but tag it as touch feedback.
         runCatching {
+            val vibrator = keyVibrator ?: return
+            if (!vibrator.hasVibrator()) return
             val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
             } else {
                 VibrationEffect.createOneShot(12L, VibrationEffect.DEFAULT_AMPLITUDE)
             }
-            deviceVibrator.vibrate(effect)
-        }.onSuccess {
-            Log.i("C3EmuHaptics", "matrixKey=$matrixKey effect=platform-click requested=true")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                vibrator.vibrate(effect,
+                    VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH))
+            } else {
+                val attributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                vibrator.vibrate(effect, attributes)
+            }
+            Log.d("C3EmuHaptics", "matrixKey=$matrixKey fallbackRequested=true")
         }.onFailure { error ->
-            val accepted = performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            Log.w(
-                "C3EmuHaptics",
-                "matrixKey=$matrixKey vibrator-request-failed frameworkAccepted=$accepted",
-                error
-            )
+            Log.w("C3EmuHaptics", "matrixKey=$matrixKey fallbackFailed", error)
         }
     }
 
@@ -123,7 +130,7 @@ class C3DeviceView @JvmOverloads constructor(
     private var photoScaleY = 1f
     private var geometryReady = false
 
-    var onMatrixKey: ((Int, Boolean) -> Unit)? = null
+    var onMatrixKey: ((Int, Boolean) -> Boolean)? = null
 
     /**
      * First-pass touch calibration, centred on the visible physical keycaps.
@@ -213,6 +220,9 @@ class C3DeviceView @JvmOverloads constructor(
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
         isClickable = true
+        // Generic View.performClick must not add Android's own click sound on
+        // release over genuine emulated keypad/audio tones.
+        isSoundEffectsEnabled = false
         isHapticFeedbackEnabled = true
         contentDescription = "Nokia C3-00 with interactive physical keyboard"
     }
@@ -340,31 +350,22 @@ class C3DeviceView @JvmOverloads constructor(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_POINTER_DOWN -> {
-                val pointerIndex = event.actionIndex
-                updatePointer(
-                    event.getPointerId(pointerIndex),
-                    event.getX(pointerIndex),
-                    event.getY(pointerIndex)
-                )
+                val index = event.actionIndex
+                touchKeys.down(event.getPointerId(index),
+                    matrixKeyAt(event.getX(index), event.getY(index)))
             }
-
-            MotionEvent.ACTION_MOVE -> {
-                for (pointerIndex in 0 until event.pointerCount) {
-                    updatePointer(
-                        event.getPointerId(pointerIndex),
-                        event.getX(pointerIndex),
-                        event.getY(pointerIndex)
-                    )
-                }
-            }
-
+            // A physical key remains down even if the finger jitters or slides
+            // outside the cap. MOVE cannot synthesize another key press.
+            MotionEvent.ACTION_MOVE -> Unit
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_POINTER_UP -> {
-                releasePointer(event.getPointerId(event.actionIndex))
-                if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
+                touchKeys.up(event.getPointerId(event.actionIndex))
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    touchKeys.cancel() // Last pointer, also discard any stale ownership.
+                    performClick() // Accessibility notification, not another matrix key.
+                }
             }
-
-            MotionEvent.ACTION_CANCEL -> keyPressLedger.clear()
+            MotionEvent.ACTION_CANCEL -> touchKeys.cancel()
         }
         return true
     }
@@ -374,12 +375,14 @@ class C3DeviceView @JvmOverloads constructor(
         return true
     }
 
-    private fun updatePointer(pointerId: Int, x: Float, y: Float) {
-        keyPressLedger.move(pointerId, matrixKeyAt(x, y))
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) touchKeys.cancel()
     }
 
-    private fun releasePointer(pointerId: Int) {
-        keyPressLedger.release(pointerId)
+    override fun onDetachedFromWindow() {
+        touchKeys.cancel()
+        super.onDetachedFromWindow()
     }
 
     private fun matrixKeyAt(x: Float, y: Float): Int? {

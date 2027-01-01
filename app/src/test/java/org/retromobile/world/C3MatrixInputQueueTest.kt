@@ -55,6 +55,30 @@ class C3MatrixInputQueueTest {
     }
 
     @Test
+    fun failedSessionResetDropsDeferredAndQueuedEdgesThenAcceptsFreshSameKey() {
+        val edges = mutableListOf<Pair<Int, Boolean>>()
+        val queue = C3MatrixInputQueue { index, pressed -> edges += index to pressed }
+        // A failed native slice can leave a short tap's release deferred.
+        queue.enqueue(29, true)
+        queue.enqueue(29, false)
+        queue.beginSlice()
+        queue.enqueue(52, true) // Arrives before session reset.
+        queue.clear()
+        assertEquals(listOf(29 to true, 29 to false), edges)
+
+        // A fresh guest must receive the same key normally, with no leftover
+        // release or queued press from its failed predecessor.
+        queue.enqueue(29, true)
+        queue.beginSlice()
+        queue.completeSlice()
+        queue.beginSlice()
+        assertEquals(listOf(29 to true, 29 to false, 29 to true), edges)
+        queue.enqueue(29, false)
+        queue.beginSlice()
+        assertEquals(listOf(29 to true, 29 to false, 29 to true, 29 to false), edges)
+    }
+
+    @Test
     fun clearReleasesAllCurrentlyPressedKeysAndDropsQueuedEvents() {
         val edges = mutableListOf<Pair<Int, Boolean>>()
         val queue = C3MatrixInputQueue { index, pressed -> edges += index to pressed }
