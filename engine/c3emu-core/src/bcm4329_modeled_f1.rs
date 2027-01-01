@@ -36,6 +36,7 @@ pub enum ModelError {
     InvalidClockRequest,CrystalNotReady,WrongReference,IncompleteTransaction,
     InvalidHeader,UnsupportedFunction,UnsupportedRegister,InvalidWidth,
     InvalidPayload,WindowUnknown,AlpUnavailable,ExtraClocks,
+    RamUnavailable,UninitializedRam,
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -116,7 +117,7 @@ impl ModelClock {
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum SampleOrigin { UndefinedClock, ModeledClockRegister, CandidateIdLow16, CandidateIdUpperMasked,
-    ModeledAcceptedWriteStatus, UnknownReadStatus, CandidateCoreIdMasked, CandidateCoreVendor, UnknownChipControlData }
+    ModeledAcceptedWriteStatus, UnknownReadStatus, CandidateCoreIdMasked, CandidateCoreVendor, UnknownChipControlData, ModeledF0ControlMasked, CandidateRamData, ModeledF1ReadStatus }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Sample {pub origin:SampleOrigin,pub known_mask:u16,pub known_value:u16}
 impl Sample {
@@ -167,16 +168,36 @@ impl PackageHypothesis {
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Operation {ClockWrite,WindowWrite(u32),ClockRead,ChipCommonId,ChipCommonCoreId,
-    ArmReset,ArmErrorClear,ArmInitiatorClear,ChipControlSelect,ChipControlRead,ChipControlIdentity}
+    ArmReset,ArmErrorClear,ArmInitiatorClear,ChipControlSelect,ChipControlRead,ChipControlIdentity,BusControlRead,BusControlWrite,
+    SocramReset, SocramErrorClear, SocramInitiatorClear, SocramRelease, RamWrite(u32,u16), RamRead(u32,u16)}
 impl Operation {
-    fn write(self)->bool{matches!(self,Self::ClockWrite|Self::WindowWrite(_)|Self::ArmReset|Self::ArmErrorClear|Self::ArmInitiatorClear|Self::ChipControlSelect|Self::ChipControlIdentity)}
-    fn payload_words(self)->usize{match self{Self::ClockWrite|Self::WindowWrite(_)=>1,_=>2}}
-    fn words(self)->usize{if self.write(){4+self.payload_words()}else{match self{Self::ClockRead=>13,_=>14}}}
+    fn write(self)->bool{matches!(self,Self::ClockWrite|Self::WindowWrite(_)|Self::ArmReset|Self::ArmErrorClear|Self::ArmInitiatorClear|Self::ChipControlSelect|Self::ChipControlIdentity|Self::BusControlWrite|Self::SocramReset|Self::SocramErrorClear|Self::SocramInitiatorClear|Self::SocramRelease|Self::RamWrite(..))}
+    fn payload_words(self)->usize{match self{Self::ClockWrite|Self::WindowWrite(_)|Self::BusControlWrite=>1,Self::RamWrite(_,len)|Self::RamRead(_,len)=>len as usize/2,_=>2}}
+    fn words(self)->usize{if self.write(){4+self.payload_words()}else{match self{Self::ClockRead|Self::BusControlRead=>13,Self::RamRead(_,len)=>12+len as usize/2,_=>14}}}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Pending {Clock(u8),Window(u32,u8),Backplane(Operation,u32)}
+enum Pending {Clock(u8),Window(u32,u8),Backplane(Operation,u32),BusControl(u8),Ram(u32)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum BackplaneScope {IdOnly,CoreResetAndSymbolicChipControl}
+pub enum ControlReadback {
+    /// Physical wake/readback and reserved bit remain unknown; stop before
+    /// issuing any write of an unresolved sampled bit.
+    MaskedWakeReserved,
+    /// Explicit logical R/W latch hypothesis from prior accepted write.
+    RetainedWrittenWake,
+    /// Separately declared self-cleared wake hypothesis; timing is NOT
+    /// documented. Do not infer it from actual board/guest behavior.
+    ClearedWakeForControl,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum BackplaneScope {
+    IdOnly,CoreResetAndSymbolicChipControl,CoreResetAndF0Control(ControlReadback),CoreResetAndF0ControlRam(ControlReadback),
+}
+impl BackplaneScope {
+    fn core_enabled(self)->bool{!matches!(self,Self::IdOnly)}
+    fn control(self)->Option<ControlReadback>{
+        match self{Self::CoreResetAndF0Control(x)|Self::CoreResetAndF0ControlRam(x)=>Some(x),_=>None}
+    }
+}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct CoreEvidence {
     /// Validated candidate target-state register commands, not a CPU run.
@@ -188,11 +209,20 @@ pub struct CoreEvidence {
     pub chipcontrol_selector:Option<u32>,
     pub chipcontrol_reads:usize,
     pub identity_writes:usize,
+    pub bus_control_reads:usize,
+    pub bus_control_writes:usize,
+    pub last_control_written:Option<u8>,
+    pub socram_reset_asserted:bool,
+    pub socram_clock_enabled:bool,
+    pub socram_serror_clear_requests:usize,
+    pub socram_initiator_clear_requests:usize,
+    pub socram_released:bool,
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct Counters {pub words:usize,pub accepted_writes:usize,pub clock_reads:usize,
     pub candidate_id_low_words:usize,pub candidate_id_upper_unknown_words:usize,
-    pub core_id_masked_words:usize,pub core_vendor_words:usize}
+    pub core_id_masked_words:usize,pub core_vendor_words:usize,
+    pub ram_write_bytes:usize,pub ram_read_bytes:usize}
 
 /// Bounded selected F1 transport over an explicitly hypothetical valid
 /// F0 initialization prefix. One transaction at a time, serialized
@@ -206,8 +236,12 @@ pub struct ModeledF1 {
     scope:BackplaneScope,
     window:Window,
     core:CoreEvidence,
+    // Explicit candidate SRAM; initially unknown, no firmware execution.
+    ram:Vec<Option<u16>>,
+    ram_pending:Vec<u16>,
     low_payload:Option<u16>,
     symbolic_chipcontrol_token:Option<u32>,
+    initial_control_written:Option<u8>,
     powered:bool,
     selected:bool,
     first:Option<u16>,
@@ -226,7 +260,8 @@ impl ModeledF1 {
     }
     pub fn new_with_scope(profile:ClockProfile,package:PackageHypothesis,scope:BackplaneScope)->Result<Self,ModelError>{
         Ok(Self{clock:ModelClock::new(profile)?,package,scope,window:Window::default(),core:CoreEvidence::default(),
-            low_payload:None,symbolic_chipcontrol_token:None,powered:false,selected:false,
+            ram:if matches!(scope,BackplaneScope::CoreResetAndF0ControlRam(_)){vec![None;0x48000/2]}else{Vec::new()},
+            ram_pending:Vec::new(),low_payload:None,symbolic_chipcontrol_token:None,initial_control_written:None,powered:false,selected:false,
             first:None,op:None,n:0,pending:None,stop:None,counters:Counters::default()})
     }
     pub fn power_changed(&mut self,powered:bool){
@@ -237,7 +272,12 @@ impl ModeledF1 {
     }
     pub fn register_conditional_f0_prefix(&mut self,settings:BusSettings,signature:u32)->Result<(),ModelError>{
         if self.selected||self.stop.is_some(){return Err(ModelError::InvalidHeader)}
-        self.clock.record_conditional_f0_prefix(settings,signature)
+        self.clock.record_conditional_f0_prefix(settings,signature)?;
+        // All earlier accepted writes are scoped to little-endian 16-bit
+        // mode, wake bit and explicitly chosen speed bucket. Phase/polarity
+        // bits were written clear. Keep physical wake/readback separate.
+        let value=0x80|if settings.high_speed{0x10}else{0}|if settings.interrupt_active_high{0x20}else{0};
+        self.initial_control_written=Some(value);Ok(())
     }
     pub fn set_elapsed_model_us(&mut self,t:u64)->Result<(),ModelError>{
         if self.selected||self.stop.is_some(){return Err(ModelError::InvalidHeader)}
@@ -251,19 +291,19 @@ impl ModeledF1 {
     /// records the representative it delivered, NOT a real register value.
     /// Identity write must return this exact token; unknown bits stay unknown.
     pub fn record_chipcontrol_read_representative_for_control(&mut self,value:u32)->Result<(),ModelError>{
-        if self.scope!=BackplaneScope::CoreResetAndSymbolicChipControl||self.selected||self.stop.is_some()
+        if !self.scope.core_enabled()||self.selected||self.stop.is_some()
             ||self.core.chipcontrol_reads!=self.core.identity_writes+1||self.symbolic_chipcontrol_token.is_some(){
             return Err(ModelError::InvalidHeader)
         }
         self.symbolic_chipcontrol_token=Some(value);Ok(())
     }
     pub fn stop(&self)->Option<ModelError>{self.stop}
-    fn fail(&mut self,e:ModelError)->Option<Sample>{self.stop=Some(e);self.pending=None;None}
+    fn fail(&mut self,e:ModelError)->Option<Sample>{self.stop=Some(e);self.pending=None;self.ram_pending.clear();None}
     pub fn select_changed(&mut self,selected:bool){
         if !self.powered||self.selected==selected{return}
         self.selected=selected;
         if self.stop.is_some(){return}
-        if selected {self.first=None;self.op=None;self.n=0;self.pending=None;self.low_payload=None}
+        if selected {self.first=None;self.op=None;self.n=0;self.pending=None;self.low_payload=None;self.ram_pending.clear()}
         else {
             let Some(op)=self.op else{self.fail(ModelError::IncompleteTransaction);return};
             if self.n!=op.words(){self.fail(ModelError::IncompleteTransaction);return}
@@ -272,17 +312,31 @@ impl ModeledF1 {
                     Some(Pending::Clock(v))=>self.clock.accept_clock_write(v),
                     Some(Pending::Window(a,v))=>self.window.write(a,v),
                     Some(Pending::Backplane(op,v))=>self.commit_backplane(op,v),
+                    Some(Pending::BusControl(v))=>{
+                        self.core.last_control_written=Some(v);self.core.bus_control_writes+=1;Ok(())
+                    }
+                    Some(Pending::Ram(address))=>{
+                        let at=address as usize/2;
+                        for (slot,word) in self.ram[at..at+self.ram_pending.len()].iter_mut().zip(&self.ram_pending){*slot=Some(*word)}
+                        self.counters.ram_write_bytes+=self.ram_pending.len()*2;
+                        self.ram_pending.clear();Ok(())
+                    }
                     None=>Err(ModelError::IncompleteTransaction),
                 };
                 if let Err(e)=result{self.fail(e);return}
                 self.counters.accepted_writes+=1;
             }else if op==Operation::ClockRead{self.counters.clock_reads+=1}
             else if op==Operation::ChipControlRead{self.core.chipcontrol_reads+=1}
+            else if op==Operation::BusControlRead{self.core.bus_control_reads+=1}
+            else if let Operation::RamRead(_,len)=op{self.counters.ram_read_bytes+=len as usize;}
         }
     }
     fn valid_backplane_write(&self,op:Operation,value:u32)->bool{
         match op {
             Operation::ArmReset=>value==0x30001,
+            Operation::SocramReset=>value==0x30001&&self.core.reset_asserted&&self.core.bus_control_writes==1&&!self.core.socram_released,
+            Operation::SocramErrorClear|Operation::SocramInitiatorClear=>value==0&&self.core.socram_reset_asserted,
+            Operation::SocramRelease=>value==0x30000&&self.core.socram_reset_asserted&&self.core.socram_serror_clear_requests>0&&self.core.socram_initiator_clear_requests>0,
             Operation::ArmErrorClear|Operation::ArmInitiatorClear=>value==0&&self.core.reset_asserted,
             Operation::ChipControlSelect=>value==1&&self.core.reset_asserted&&self.core.serror_clear_requests>=1&&self.core.initiator_error_clear_requests>=1,
             Operation::ChipControlIdentity=>self.core.chipcontrol_selector==Some(1)&&
@@ -296,6 +350,10 @@ impl ModeledF1 {
             Operation::ArmReset=>{
                 self.core.reset_asserted=true;self.core.core_clock_enabled=true;self.core.force_gated_clocks=true;
             }
+            Operation::SocramReset=>{self.core.socram_reset_asserted=true;self.core.socram_clock_enabled=true;}
+            Operation::SocramErrorClear=>self.core.socram_serror_clear_requests+=1,
+            Operation::SocramInitiatorClear=>self.core.socram_initiator_clear_requests+=1,
+            Operation::SocramRelease=>{self.core.socram_reset_asserted=false;self.core.socram_released=true;}
             Operation::ArmErrorClear=>self.core.serror_clear_requests+=1,
             Operation::ArmInitiatorClear=>self.core.initiator_error_clear_requests+=1,
             Operation::ChipControlSelect=>self.core.chipcontrol_selector=Some(value),
@@ -306,7 +364,41 @@ impl ModeledF1 {
             _=>return Err(ModelError::UnsupportedRegister),
         }Ok(())
     }
+    fn control_read_sample(&self)->Option<Sample>{
+        let mode=self.scope.control()?;
+        let v=self.initial_control_written?;
+        let (mask,value)=match mode{
+            ControlReadback::MaskedWakeReserved=>(0x3f,v&0x3f),
+            ControlReadback::RetainedWrittenWake=>(0xbf,v&0xbf),
+            ControlReadback::ClearedWakeForControl=>(0xbf,v&0x3f),
+        };
+        Some(Sample::bits(SampleOrigin::ModeledF0ControlMasked,mask,value as u16))
+    }
+    fn valid_control_write(&self,value:u8)->bool{
+        let Some(mode)=self.scope.control() else{return false};
+        if mode==ControlReadback::MaskedWakeReserved||self.core.bus_control_reads!=1||
+            self.core.bus_control_writes!=0||value&0x40!=0{return false}
+        let Some(read)=self.control_read_sample() else{return false};
+        // Actual RMW may modify only high-speed bit4; all other known
+        // fields must be preserved. Unknown reserved bit has explicit zero
+        // test representative on writes; do not invent a physical value.
+        ((value as u16)^read.known_value)&read.known_mask&!0x10==0
+    }
     fn decode(&self,header:GspiHeader)->Result<Operation,ModelError>{
+        if header.function()==0&&self.scope.control().is_some() {
+            if !header.increment()||header.address()!=0||header.length_field()!=1||
+                self.core.identity_writes!=1||self.core.bus_control_writes!=0{
+                return Err(ModelError::UnsupportedRegister)
+            }
+            if header.is_write() {
+                if self.core.bus_control_reads!=1||self.scope.control()==Some(ControlReadback::MaskedWakeReserved){
+                    return Err(ModelError::UnsupportedRegister)
+                }
+                return Ok(Operation::BusControlWrite)
+            }
+            if self.core.bus_control_reads!=0{return Err(ModelError::UnsupportedRegister)}
+            return Ok(Operation::BusControlRead)
+        }
         if header.function()!=1{return Err(ModelError::UnsupportedFunction)}
         if !header.increment(){return Err(ModelError::InvalidHeader)}
         if self.clock.availability().is_none(){return Err(ModelError::NoValidF0Prefix)}
@@ -319,10 +411,31 @@ impl ModeledF1 {
         if matches!(a,0x1000a..=0x1000c)&&header.is_write(){
             if len!=1{return Err(ModelError::InvalidWidth)}return Ok(Operation::WindowWrite(a))
         }
-        if len!=4{return Err(ModelError::InvalidWidth)}
         let translated=self.window.translate_word(a)?;
+        // Published F1 limit and exact owner constructor are 64 bytes.
+        // No transaction may span a 32-KiB backplane window, request
+        // out-of-range memory, uninitialized data, or RAM before release.
+        if !self.ram.is_empty()&&translated<0x48000 {
+            if len==0||len>64||len%4!=0{return Err(ModelError::InvalidWidth)}
+            let end=translated.checked_add(len as u32).ok_or(ModelError::InvalidHeader)?;
+            if end>0x48000||(a&0x7fff)+len as u32>0x8000{return Err(ModelError::InvalidHeader)}
+            if !self.core.socram_released||!self.core.socram_clock_enabled||!self.core.reset_asserted{return Err(ModelError::RamUnavailable)}
+            if header.is_write(){return Ok(Operation::RamWrite(translated,len))}
+            if self.ram[translated as usize/2..end as usize/2].iter().any(Option::is_none){return Err(ModelError::UninitializedRam)}
+            return Ok(Operation::RamRead(translated,len));
+        }
+        if len!=4{return Err(ModelError::InvalidWidth)}
         if !header.is_write()&&translated==0x18000000{return Ok(Operation::ChipCommonId)}
-        if self.scope==BackplaneScope::CoreResetAndSymbolicChipControl{
+        if !self.ram.is_empty()&&header.is_write(){
+            match translated{
+                0x18003f98 if self.core.socram_reset_asserted=>return Ok(Operation::SocramRelease),
+                0x18003f98=>return Ok(Operation::SocramReset),
+                0x18003f9c if self.core.socram_reset_asserted=>return Ok(Operation::SocramErrorClear),
+                0x18003f90 if self.core.socram_reset_asserted=>return Ok(Operation::SocramInitiatorClear),
+                _=>{}
+            }
+        }
+        if self.scope.core_enabled(){
             match (translated,header.is_write()){
                 (0x18000ffc,false)=>return Ok(Operation::ChipCommonCoreId),
                 (0x18002f98,true)=>return Ok(Operation::ArmReset),
@@ -353,7 +466,10 @@ impl ModeledF1 {
             if n>=op.words(){return self.fail(ModelError::ExtraClocks)}
             if op.write(){
                 if n<2+op.payload_words(){
-                    if op.payload_words()==1 {
+                    if let Operation::RamWrite(address,_)=op{
+                        self.ram_pending.push(tx);
+                        if self.ram_pending.len()==op.payload_words(){self.pending=Some(Pending::Ram(address))}
+                    }else if op.payload_words()==1 {
                         let value=tx as u8;
                         match op {
                             Operation::ClockWrite=>{
@@ -364,6 +480,10 @@ impl ModeledF1 {
                                 let mut test=self.window;
                                 if let Err(e)=test.write(a,value){return self.fail(e)}
                                 self.pending=Some(Pending::Window(a,value));
+                            }
+                            Operation::BusControlWrite=>{
+                                if !self.valid_control_write(value){return self.fail(ModelError::InvalidPayload)}
+                                self.pending=Some(Pending::BusControl(value));
                             }
                             _=>unreachable!(),
                         }
@@ -403,6 +523,16 @@ impl ModeledF1 {
                     Sample::bits(SampleOrigin::CandidateCoreVendor,0xffff,0x4243)
                 }
                 (Operation::ChipControlRead,10|11)=>Sample::unknown(SampleOrigin::UnknownChipControlData),
+                (Operation::BusControlRead,10)=>self.control_read_sample().expect("selected readback hypothesis"),
+                (Operation::RamRead(address,len),n) if n<10+len as usize/2=>{
+                    let word=self.ram[address as usize/2+n-10].expect("validated initialized RAM");
+                    Sample::bits(SampleOrigin::CandidateRamData,u16::MAX,word)
+                }
+                (Operation::RamRead(_,len),n) if n==10+len as usize/2=>{
+                    // Table 6 bit1 is current F2/F3 read underflow, not F1.
+                    // All other live status stays unknown.
+                    Sample::bits(SampleOrigin::ModeledF1ReadStatus,2,0)
+                }
                 _=>Sample::unknown(SampleOrigin::UnknownReadStatus),
             }}
         };
@@ -511,6 +641,99 @@ mod tests {
         assert!(m.core_evidence().reset_asserted);
         assert!(!m.clock().availability().unwrap().ht);
         assert_eq!(m.record_chipcontrol_read_representative_for_control(0),Err(ModelError::InvalidHeader));
+    }
+    #[test]
+    fn bus_control_readback_preserves_known_mode_and_requires_explicit_wake_hypothesis(){
+        for (mode,mask,value) in [
+            (ControlReadback::MaskedWakeReserved,0x3f,0x10),
+            (ControlReadback::RetainedWrittenWake,0xbf,0x90),
+            (ControlReadback::ClearedWakeForControl,0xbf,0x10),
+        ]{
+            let mut m=ModeledF1::new_with_scope(profile(AvailabilityOrder::AlpBit6HtBit7,
+                Oscillator::DocumentedDefault8ms,Pll::NeverLocks),PackageHypothesis::Package289,
+                BackplaneScope::CoreResetAndF0Control(mode)).unwrap();
+            m.power_changed(true);
+            let mut s=settings();s.high_speed=true; // explicit owner high-speed control configuration
+            m.register_conditional_f0_prefix(s,0xfeed_bead).unwrap();
+            m.core.identity_writes=1; // isolated unit fixture; native probe establishes this transaction
+            let result=transfer(&mut m,0x40000001,&[0;11]);
+            assert_eq!(result[10].known_mask,mask);assert_eq!(result[10].known_value,value);
+            if mode==ControlReadback::MaskedWakeReserved{
+                m.select_changed(true);assert!(m.shift_word(1).is_some());
+                assert_eq!(m.shift_word(0xc000),None);assert_eq!(m.stop(),Some(ModelError::UnsupportedRegister));
+            }else{
+                let status=transfer(&mut m,0xc0000001,&[value,0,0]);
+                assert_eq!(status[3].known_mask,4);assert_eq!(m.core.last_control_written,Some(value as u8));
+                assert_eq!(m.core.bus_control_writes,1);assert!(!m.clock().availability().unwrap().ht);
+            }
+        }
+    }
+    fn ram_ready(release:bool)->ModeledF1 {
+        let mut m=ModeledF1::new_with_scope(profile(AvailabilityOrder::AlpBit6HtBit7,
+            Oscillator::DocumentedDefault8ms,Pll::NeverLocks),PackageHypothesis::Package289,
+            BackplaneScope::CoreResetAndF0ControlRam(ControlReadback::RetainedWrittenWake)).unwrap();
+        m.power_changed(true);m.register_conditional_f0_prefix(settings(),0xfeed_bead).unwrap();
+        m.set_elapsed_model_us(10_000).unwrap();
+        transfer(&mut m,0xd8007001,&[0x1b,0,0]);
+        for (hdr,v) in [(0xd8005001,0),(0xd8005801,0),(0xd8006001,0x18)]{transfer(&mut m,hdr,&[v,0,0]);}
+        // Isolated unit fixture for previous ARM reset and bus-control
+        // completion, which the actual guest probe exercises separately.
+        m.core.reset_asserted=true;m.core.bus_control_writes=1;
+        if release {
+            transfer(&mut m,0xd5fcc004,&[1,3,0,0]); // SOCRAM TMSLOW
+            transfer(&mut m,0xd5fce004,&[0,0,0,0]);
+            transfer(&mut m,0xd5fc8004,&[0,0,0,0]);
+            transfer(&mut m,0xd5fcc004,&[0,3,0,0]);
+            assert!(m.core.socram_released&&!m.core.socram_reset_asserted);
+        }
+        transfer(&mut m,0xd8006001,&[0,0,0]);m
+    }
+    fn ram_header(write:bool,addr:u32,len:u16)->u32{
+        (if write{0xd4000000}else{0x54000000})|((addr&0x7fff)<<11)|len as u32
+    }
+    fn expect_ram_reject(m:&mut ModeledF1,h:u32,e:ModelError){
+        m.select_changed(true);assert!(m.shift_word(h as u16).is_some());
+        assert_eq!(m.shift_word((h>>16) as u16),None);assert_eq!(m.stop(),Some(e));
+    }
+    #[test]
+    fn scoped_ram_roundtrip_defined_data_only_after_full_descriptor(){
+        let mut m=ram_ready(true);
+        let payload:Vec<u16>=(0..32).map(|i|0x9a00+i).collect();
+        let mut tail=payload.clone();tail.extend([0,0]);
+        let status=transfer(&mut m,ram_header(true,0,64),&tail);
+        assert_eq!(status[34],Sample::bits(SampleOrigin::ModeledAcceptedWriteStatus,4,0));
+        assert_eq!(m.counters().ram_write_bytes,64);
+        let read=transfer(&mut m,ram_header(false,0,64),&[0;42]);
+        for (i,v) in payload.iter().enumerate(){
+            assert_eq!(read[10+i],Sample::bits(SampleOrigin::CandidateRamData,0xffff,*v));
+        }
+        assert_eq!(read[42],Sample::bits(SampleOrigin::ModeledF1ReadStatus,2,0));
+        assert_eq!(read[43],Sample::unknown(SampleOrigin::UnknownReadStatus));
+        assert_eq!(m.counters().ram_read_bytes,64);
+        assert!(m.core.reset_asserted);assert!(!m.clock().availability().unwrap().ht);
+        m.power_changed(false);assert_eq!(m.shift_word(0),None);
+        m.power_changed(true);assert!(m.ram.iter().all(Option::is_none));
+        assert!(!m.core.socram_released);assert_eq!(m.counters().ram_write_bytes,0);
+    }
+    #[test]
+    fn scoped_ram_fails_closed_on_reset_bounds_uninitialized_and_partial_transaction(){
+        expect_ram_reject(&mut ram_ready(false),ram_header(true,0,64),ModelError::RamUnavailable);
+        expect_ram_reject(&mut ram_ready(true),ram_header(false,0,4),ModelError::UninitializedRam);
+        expect_ram_reject(&mut ram_ready(true),ram_header(true,0,0),ModelError::InvalidWidth);
+        expect_ram_reject(&mut ram_ready(true),ram_header(true,0,68),ModelError::InvalidWidth);
+        expect_ram_reject(&mut ram_ready(true),ram_header(true,0x7ffc,8),ModelError::InvalidHeader);
+        let mut m=ram_ready(true);let h=ram_header(true,0,64);
+        m.select_changed(true);
+        for w in [h as u16,(h>>16) as u16,0xa5a5,0x5a5a]{assert!(m.shift_word(w).is_some())}
+        m.select_changed(false);assert_eq!(m.stop(),Some(ModelError::IncompleteTransaction));
+        assert_eq!(m.counters().ram_write_bytes,0);assert!(m.ram.iter().all(Option::is_none));
+        let mut m=ram_ready(true);
+        transfer(&mut m,0xd8005801,&[4,0,0]);
+        // Last 32-KiB window, last aligned word is within candidate RAM.
+        transfer(&mut m,ram_header(true,0x7ffc,4),&[0x1,0x2,0,0]);
+        assert_eq!(m.ram[0x48000/2-2],Some(1));assert_eq!(m.ram[0x48000/2-1],Some(2));
+        transfer(&mut m,0xd8005001,&[0x80,0,0]);
+        expect_ram_reject(&mut m,ram_header(true,0,4),ModelError::UnsupportedRegister);
     }
     #[test]
     fn package_hypotheses_are_explicit_and_never_assign_revision_or_core_count(){
