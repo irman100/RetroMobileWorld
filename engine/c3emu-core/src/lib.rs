@@ -20,6 +20,7 @@ pub mod fxhash;
 pub mod gpio;
 pub mod gspi_header;
 pub mod bcm4329_f0;
+pub mod bcm4329_candidate_transport;
 pub mod gptimer;
 pub mod i2c;
 pub mod isi;

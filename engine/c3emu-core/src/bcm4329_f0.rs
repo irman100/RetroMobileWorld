@@ -318,6 +318,29 @@ mod tests {
     }
 
     #[test]
+    fn later_guest_16_byte_delay_aligns_exact_tx20_rx8_but_not_reset_init2() {
+        let mut model=Bcm4329F0::default();
+        let read=GspiHeader::from_guest_le([4,0xa0,0,0x40]);
+        let logical_test=ReadPhase::LogicalData(RegisterValue{bytes:4,value:0xfeed_bead});
+        let reset=model.plan_write_read_32(read).unwrap();
+        assert_eq!(reset.phase_after_clocks(32),logical_test);
+        assert_eq!(reset.phase_after_clocks(64),ReadPhase::UnmodeledStatus);
+        assert_eq!(reset.phase_after_clocks(160),ReadPhase::Complete);
+        model.write(GspiHeader::from_guest_le([1,0,0,0xc0]),0x80).unwrap();
+        model.write(GspiHeader::from_guest_le([1,8,0,0xc0]),16).unwrap();
+        model.write(GspiHeader::from_guest_le([1,0x10,0,0xc0]),7).unwrap();
+        let configured=model.plan_write_read_32(read).unwrap();
+        assert_eq!(configured.phase_after_clocks(31),ReadPhase::Command);
+        assert_eq!(configured.phase_after_clocks(32),ReadPhase::ResponseDelay);
+        assert_eq!(configured.phase_after_clocks(159),ReadPhase::ResponseDelay);
+        assert_eq!(configured.phase_after_clocks(160),logical_test);
+        assert_eq!(configured.phase_after_clocks(191),logical_test);
+        assert_eq!(configured.phase_after_clocks(192),ReadPhase::UnmodeledStatus);
+        assert_eq!(configured.phase_after_clocks(223),ReadPhase::UnmodeledStatus);
+        assert_eq!(configured.phase_after_clocks(224),ReadPhase::Complete);
+    }
+
+    #[test]
     fn width_byte_order_and_status_delay_modes_do_not_generate_wire_bytes() {
         let mut model=Bcm4329F0::default();
         model.write(header(true,0,0,1),0x03).unwrap();

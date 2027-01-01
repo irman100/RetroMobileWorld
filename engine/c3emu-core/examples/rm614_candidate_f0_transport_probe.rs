@@ -1,0 +1,453 @@
+//! Detached candidate F0 experiment using original owner RM-614 constructors
+//! and polling primitives. Not a full OS call-stack replay, silicon identity,
+//! physical bit-order proof, or usable WLAN. Use exact-archive runner only.
+use c3emu::{
+    bcm4329_candidate_transport::{CandidateTransport, HostWordConvention, SampleOrigin, StopReason, UndefinedSamplePolicy},
+    bcm4329_f0::Bcm4329F0,
+    gspi_header::GspiHeader,
+    boot::{setup, BootOptions},
+    machine::{parse_mmio_model, Machine, DEFAULT_MMIO_MODEL},
+    spi::{SpiTarget, WlanBoardTarget},
+    storage::{Backend, MemDisks},
+    uc::RegisterARM,
+};
+use std::{cell::RefCell, collections::BTreeMap, fs, rc::Rc};
+
+const OBJ: u64 = 0x0010_0000;
+const TX: u64 = OBJ + 0x100;
+const RX: u64 = OBJ + 0x300;
+const FLAG: u64 = OBJ + 0x900;
+const SPI: u64 = 0x088d_0000;
+const POWER: u64 = 0x088c_e014;
+const IOCR2: u64 = 0x088d_103c;
+const TRANSPORT_VENEER: u64 = 0x803f_9d70;
+const TRANSPORT_BODY: u64 = 0x8084_bb86;
+const PROVIDER_BOUNDARY: u64 = 0x8084_bbb4;
+
+struct ControlledAdapter(Rc<RefCell<CandidateTransport>>);
+impl SpiTarget for ControlledAdapter {
+    fn transfer_word(&mut self, word: u16) -> Option<u16> {
+        // Explicit adapter: both an undefined completed-clock sample and a
+        // documented logical payload sample go through the host shift FIFO.
+        // NoTransfer/unsupported status NEVER produces a word.
+        self.0.borrow_mut().shift_word(word).map(|sample| {
+            assert!(matches!(sample.origin, SampleOrigin::UndefinedCompletedClock | SampleOrigin::LogicalF0TestPayload));
+            sample.value
+        })
+    }
+}
+impl WlanBoardTarget for ControlledAdapter {
+    fn power_changed(&mut self, powered: bool) { self.0.borrow_mut().power_changed(powered); }
+    fn select_changed(&mut self, selected: bool) { self.0.borrow_mut().select_changed(selected); }
+}
+
+fn machine(fw: &[u8], ppm: &[u8]) -> (Machine<'static>, u64, Rc<RefCell<CandidateTransport>>) {
+    let disks: MemDisks = Rc::new(RefCell::new(BTreeMap::new()));
+    let mut m = Machine::new(0, parse_mmio_model(DEFAULT_MMIO_MODEL).unwrap()).unwrap();
+    setup(&mut m, fw, Some(ppm), BootOptions {
+        oslog_echo: false, isi: false, storage: Backend::Memory(disks),
+    }).expect("setup verified owner archive");
+    let stack = m.uc.reg_read(RegisterARM::SP).unwrap();
+    let candidate = Rc::new(RefCell::new(CandidateTransport::new(
+        HostWordConvention::LowHalfwordFirst16,
+        UndefinedSamplePolicy::Alternating(0xaaaa, 0x5555),
+    )));
+    m.st.borrow_mut().spi.attach_wlan_board_target(Box::new(ControlledAdapter(Rc::clone(&candidate))));
+    // No default device is modified; this explicit test instance is powered.
+    c3emu::spi::write(&mut m.st.borrow_mut().spi, POWER, 4, 1 << 24);
+    c3emu::spi::write(&mut m.st.borrow_mut().spi, IOCR2, 1, 0x81);
+    c3emu::spi::write(&mut m.st.borrow_mut().spi, SPI + 4, 1, 2);
+    m.iolog(SPI, 0x2000).unwrap();
+    (m, stack, candidate)
+}
+
+fn read_u32(m: &mut Machine<'_>, address: u64) -> u32 {
+    u32::from_le_bytes(m.uc.mem_read_as_vec(address, 4).unwrap().try_into().unwrap())
+}
+
+fn clear_bounded_stop(m: &mut Machine<'_>) {
+    // Independent scratch-harness segments only. Never clear a guest fatal,
+    // error, watchdog or unsupported candidate condition to resume the OS.
+    let mut s = m.st.borrow_mut();
+    if let Some(reason) = &s.stop_reason {
+        assert!(reason.starts_with("HLE stop at "), "unexpected stop: {reason}");
+    }
+    s.stop_reason = None;
+}
+
+fn run_bounded(m: &mut Machine<'_>, entry: u64, stop: u64, label: &str) -> u64 {
+    clear_bounded_stop(m);
+    let initial = m.st.borrow().icount;
+    m.hle_stop(stop, label);
+    let reason = m.run_fast(entry | 1, initial + 2048, |_| true);
+    assert_eq!(reason, format!("HLE stop at {label}"));
+    let final_count = m.st.borrow().icount;
+    final_count - initial
+}
+
+/// Execute actual state branch + virtual constructor + descriptor builder.
+/// Stop before the lower OS-owned provider is invoked. The untouched initial
+/// TX padding is measured with scratch fill patterns, never presumed zero.
+fn construct(m: &mut Machine<'_>, stack: u64, init1: bool, fill: u8) -> (Vec<u8>, u32) {
+    construct_state(m,stack,if init1 {0x10} else {0x11},fill)
+}
+fn construct_state(m: &mut Machine<'_>, stack: u64, state: u32, fill: u8) -> (Vec<u8>, u32) {
+    let init1=state==0x10;
+    assert!(matches!(state,0x10|0x11|0x1e));
+    let mut obj = [0u8; 0x80];
+    for (offset, value) in [(0, 0x80e7_1348u32), (0x18, 0), (0x28, 1),
+        (0x38, TX as u32), (0x3c, RX as u32), (0x48, 3)] {
+        obj[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    m.uc.mem_write(OBJ, &obj).unwrap();
+    m.uc.mem_write(TX, &[fill; 512]).unwrap();
+    m.uc.mem_write(RX, &[0; 512]).unwrap();
+    let caller = OBJ + 0x600;
+    let wlan_state = OBJ + 0x700;
+    m.uc.mem_write(caller + 0x48, &(OBJ as u32).to_le_bytes()).unwrap();
+    m.uc.mem_write(stack + 0x20, &(wlan_state as u32).to_le_bytes()).unwrap();
+    for (reg, value) in [(RegisterARM::R0, OBJ), (RegisterARM::R1, 0),
+        (RegisterARM::R2, 0), (RegisterARM::R3, 0), (RegisterARM::R4, caller),
+        (RegisterARM::SP, stack), (RegisterARM::LR, 0x8013_0001)] {
+        m.uc.reg_write(reg, value).unwrap();
+    }
+    let entry=match state {0x10=>0x8042_93e6,0x11=>0x8042_9424,0x1e=>0x8042_94e6,_=>unreachable!()};
+    run_bounded(m,entry,TRANSPORT_VENEER,"transport_veneer");
+    assert_eq!(read_u32(m,wlan_state+0x30),state);
+    let tx_ptr = m.uc.reg_read(RegisterARM::R1).unwrap();
+    let tx_len = m.uc.reg_read(RegisterARM::R2).unwrap() as u32;
+    let rx_ptr = m.uc.reg_read(RegisterARM::R3).unwrap();
+    let sp = m.uc.reg_read(RegisterARM::SP).unwrap();
+    let rx_len = read_u32(m, sp);
+    assert_eq!(tx_ptr, TX); assert_eq!(rx_ptr, RX);
+    assert_eq!((tx_len, rx_len), if init1 { (8,0) } else {(20,8)});
+    let bytes = m.uc.mem_read_as_vec(TX, tx_len as usize).unwrap();
+    if init1 { assert_eq!(bytes, vec![0;8]); }
+    else { assert_eq!(&bytes[..4], &[4,0xa0,0,if state==0x1e {0x40}else{0}]); }
+    // Enter the real veneer-resolved body with its original ABI arguments.
+    // The procedure copies the real lengths/pointers into the transfer object.
+    run_bounded(m, TRANSPORT_BODY, PROVIDER_BOUNDARY, "descriptor_provider_boundary");
+    assert_eq!(read_u32(m, OBJ+0x4c), TX as u32);
+    assert_eq!(read_u32(m, OBJ+0x50), tx_len);
+    assert_eq!(read_u32(m, OBJ+0x54), RX as u32);
+    assert_eq!(read_u32(m, OBJ+0x58), rx_len);
+    (bytes,rx_len)
+}
+
+fn write_setup(m: &mut Machine<'_>, words: usize) {
+    m.uc.mem_write(FLAG, &[0;8]).unwrap();
+    for (reg, val) in [(RegisterARM::R2,SPI),(RegisterARM::R4,0),
+        (RegisterARM::R1,0x8000),(RegisterARM::R5,TX),
+        (RegisterARM::R6,words as u64),(RegisterARM::R7,FLAG)] {
+        m.uc.reg_write(reg,val).unwrap();
+    }
+}
+fn select(m: &mut Machine<'_>, selected: bool) {
+    c3emu::spi::write(&mut m.st.borrow_mut().spi, IOCR2, 1, if selected {0x80} else {0x81});
+}
+
+fn init1(m: &mut Machine<'_>, stack: u64, c: &Rc<RefCell<CandidateTransport>>) -> u64 {
+    let (bytes, rx) = construct(m, stack, true, 0xa5);
+    assert_eq!(bytes, vec![0;8]); assert_eq!(rx,0);
+    select(m,true); write_setup(m,4);
+    let executed = run_bounded(m,0x8073_a838,0x8073_a862,"write_before_os_helper");
+    assert_eq!(m.uc.reg_read(RegisterARM::R4).unwrap(),4);
+    select(m,false); assert!(c.borrow().counters().init1_completed);
+    assert_eq!(c.borrow().counters().undefined_samples,4);
+    assert_eq!(c.borrow().counters().logical_payload_words,0);
+    executed
+}
+
+fn read_setup(m: &mut Machine<'_>, stack: u64, words: usize, dest: u64) {
+    m.uc.mem_write(stack+4,&(words as u32).to_le_bytes()).unwrap();
+    for (reg,val) in [(RegisterARM::R4,0),(RegisterARM::R5,SPI),
+        (RegisterARM::R6,FLAG),(RegisterARM::R7,dest),(RegisterARM::SP,stack)] {
+        m.uc.reg_write(reg,val).unwrap();
+    }
+}
+
+fn run_until_unmodeled_status(m: &mut Machine<'_>, entry: u64, c: &Rc<RefCell<CandidateTransport>>) -> u64 {
+    clear_bounded_stop(m);
+    let initial=m.st.borrow().icount;
+    m.fast_start(entry | 1);
+    // Stop immediately at the explicit candidate state. No arbitrary response,
+    // guest polling shortcut, forced success or watchdog bypass.
+    loop {
+        let count=m.st.borrow().icount;
+        assert!(count-initial < 512,"candidate never reached unsupported status");
+        if let Err(reason)=m.fast_slice(count+1) {
+            assert!(reason.starts_with("instruction limit"),"unexpected guest stop: {reason}");
+        }
+        if let Some(stop)=c.borrow().stop_reason() {
+            assert_eq!(stop,StopReason::UnmodeledStatus);
+            break;
+        }
+    }
+    m.st.borrow().icount-initial
+}
+
+fn actual_descriptor_path(fw: &[u8], ppm: &[u8], fill: u8) -> (Vec<u8>, u64, u64) {
+    let (mut m, stack, c)=machine(fw,ppm);
+    let init1_count=init1(&mut m,stack,&c);
+    let (bytes,_)=construct(&mut m,stack,false,fill);
+    select(&mut m,true);
+    // Test the actual 20-byte descriptor as a contiguous write phase under
+    // the candidate's documented normal write-read assumption. This is a
+    // deliberately conditional mapping, NOT the unseen OS provider behavior.
+    write_setup(&mut m,bytes.len()/2);
+    let stop_count=run_until_unmodeled_status(&mut m,0x8073_a838,&c);
+    assert_eq!(c.borrow().counters().logical_payload_words,2);
+    assert_eq!(c.borrow().counters().undefined_samples,6);
+    // The normal candidate's payload arrived during the write primitive and
+    // was discarded, before the declared 20 TX bytes were completed.
+    assert_eq!(m.uc.reg_read(RegisterARM::R4).unwrap(),4);
+    let s=m.st.borrow();
+    assert_eq!(s.spi.tx_word_count(),9); // 4 INIT1 + 5 attempted INIT2 words.
+    assert_eq!(s.spi.rx_word_count(),8); // 4 + 2 undefined + 2 documented data.
+    (bytes,init1_count,stop_count)
+}
+
+fn documented_read_control(fw: &[u8], ppm: &[u8]) -> (u64,u64,u64) {
+    let (mut m, stack, c)=machine(fw,ppm);
+    init1(&mut m,stack,&c);
+    construct(&mut m,stack,false,0);
+    select(&mut m,true);
+    // Explicitly a document-shape control, not the original 20-byte descriptor:
+    // 32 command bits then a read primitive on the same selected candidate.
+    write_setup(&mut m,2);
+    let command_count=run_bounded(&mut m,0x8073_a838,0x8073_a862,"write_before_os_helper");
+    assert_eq!(c.borrow().counters().logical_payload_words,0);
+    read_setup(&mut m,stack,2,RX);
+    let read_count=run_bounded(&mut m,0x8073_a6e6,0x8073_a726,"read_before_os_helper");
+    let data=read_u32(&mut m,RX);
+    assert_eq!(data,0xfeed_bead);
+    assert_eq!(c.borrow().counters().logical_payload_words,2);
+    // The next word is documented as a status phase, but its live value is not
+    // implemented. Actual read primitive attempts the clock; stop immediately.
+    read_setup(&mut m,stack,1,RX+4);
+    let stop_count=run_until_unmodeled_status(&mut m,0x8073_a6e6,&c);
+    assert_eq!(read_u32(&mut m,RX+4),0);
+    (command_count,read_count,stop_count)
+}
+
+fn write_u32(m: &mut Machine<'_>, address: u64, val: u32) {
+    m.uc.mem_write(address,&val.to_le_bytes()).unwrap();
+}
+
+// This fixture explicitly supplies candidate class and already-configured
+// provider/driver state. All dispatch instructions, list construction and
+// lower validation are original, but OS acquisition of that state is NOT
+// replayed. No helper is patched to return success.
+fn provider_route(fw: &[u8], ppm: &[u8], init1: bool) -> (u64,u64) {
+    let (mut m,stack,_candidate)=machine(fw,ppm);
+    let (_bytes,rx_len)=construct(&mut m,stack,init1,0x5a);
+    let tx_len=if init1 {8} else {20};
+    let provider=OBJ+0xa00;
+    let spi_handle=OBJ+0xb00;
+    const DRIVER: u64=0x80f6_0198;
+    const CONFIG: u64=0x818e_a294;
+    const VALIDATOR: u64=0x818e_a2bc;
+    m.uc.mem_write(provider,&[0;64]).unwrap();
+    write_u32(&mut m,OBJ+0x10,provider as u32);
+    // Candidate class vtable observed in both original WLAN top-level factories.
+    write_u32(&mut m,provider,0x80e6_95c0);
+    write_u32(&mut m,provider+8,spi_handle as u32);
+    write_u32(&mut m,provider+0x30,1); // fixture: already active
+    let mode=read_u32(&mut m,OBJ+0x68);
+    write_u32(&mut m,provider+0x38,mode); // fixture: matching request configuration
+    m.uc.mem_write(DRIVER,&[0;0x50]).unwrap();
+    m.uc.mem_write(CONFIG,&[0;0x30]).unwrap();
+    write_u32(&mut m,DRIVER+0x0c,2); // idle original driver state
+    let handle_tag=0x4449_5053;
+    write_u32(&mut m,DRIVER+0x20,handle_tag);
+    write_u32(&mut m,spi_handle,handle_tag);
+    write_u32(&mut m,CONFIG+0x20,64); // fixture: short transfers use polling
+    m.uc.mem_write(VALIDATOR+4,&[2]).unwrap(); // halfword alignment
+    m.uc.mem_write(VALIDATOR+6,&64u16.to_le_bytes()).unwrap();
+    // Resume from the original descriptor provider boundary with candidate
+    // class. It must reach the actual lower driver, not a mocked callback.
+    m.st.borrow_mut().hle_stops.remove(&PROVIDER_BOUNDARY);
+    let write_entry=0x8073_a7e8;
+    let dispatch_count=run_bounded(&mut m,PROVIDER_BOUNDARY,write_entry,"real_lower_write_entry");
+    assert_eq!(read_u32(&mut m,provider+0x10),1);
+    assert_eq!(read_u32(&mut m,provider+0x14),TX as u32);
+    assert_eq!(read_u32(&mut m,provider+0x18),tx_len);
+    let next=read_u32(&mut m,provider+0x1c);
+    assert_eq!(next,if init1 {0}else{provider as u32+0x20});
+    assert_eq!(m.uc.reg_read(RegisterARM::R0).unwrap(),TX);
+    assert_eq!(m.uc.reg_read(RegisterARM::R1).unwrap(),tx_len as u64);
+    assert_eq!(read_u32(&mut m,DRIVER+0x10),next);
+    let has_cs=|m:&Machine<'_>,value:&str| m.st.borrow().events.iter()
+        .filter(|(_,e)| e.contains("0x088d103c") && e.contains(value)).count();
+    assert_eq!(has_cs(&m," = 0x80 "),1);
+    assert_eq!(has_cs(&m," = 0x81 "),0);
+    assert_eq!(m.st.borrow().spi.tx_word_count(),0); // no clocks yet
+    if init1 { return (dispatch_count,0); }
+    assert_eq!(read_u32(&mut m,provider+0x20),0);
+    assert_eq!(read_u32(&mut m,provider+0x24),RX as u32);
+    assert_eq!(read_u32(&mut m,provider+0x28),rx_len);
+    assert_eq!(read_u32(&mut m,provider+0x2c),0);
+    // Independent continuation experiment: enter the original remaining-list
+    // walker with the ACTUAL remaining list just obtained. This is not
+    // completion of the write helper; we never make it return success.
+    // The caller argument 0 selects the original synchronous continuation.
+    m.uc.reg_write(RegisterARM::R0,0).unwrap();
+    let continuation=run_bounded(&mut m,0x807e_df28,0x8073_a6a8,"real_lower_read_entry");
+    assert_eq!(m.uc.reg_read(RegisterARM::R0).unwrap(),RX);
+    assert_eq!(m.uc.reg_read(RegisterARM::R1).unwrap(),rx_len as u64);
+    assert_eq!(read_u32(&mut m,DRIVER+0x10),0);
+    assert_eq!(has_cs(&m," = 0x80 "),1);
+    assert_eq!(has_cs(&m," = 0x81 "),0);
+    assert_eq!(m.st.borrow().spi.tx_word_count(),0);
+    (dispatch_count,continuation)
+}
+
+// Parser-only scratch injection: these values do NOT come from the bus and
+// MUST NEVER be used as a candidate response or to advance a normal guest.
+fn parser_control(fw:&[u8],ppm:&[u8],value:u32,status:u32,later:bool)->u64 {
+    let (mut m,stack,_candidate)=machine(fw,ppm);
+    construct(&mut m,stack,false,0x5a);
+    assert_eq!(read_u32(&mut m,OBJ+0x34),4);
+    assert_eq!(read_u32(&mut m,OBJ+0x40),0);
+    write_u32(&mut m,RX,value); write_u32(&mut m,RX+4,status);
+    write_u32(&mut m,OBJ+0x44,0xdead_0000);
+    // Scratch stack and caller object used by the real virtual reader.
+    m.uc.reg_write(RegisterARM::R0,OBJ).unwrap();
+    m.uc.reg_write(RegisterARM::R4,OBJ+0x600).unwrap();
+    m.uc.reg_write(RegisterARM::SP,stack).unwrap();
+    m.uc.reg_write(RegisterARM::LR,0x8013_0001).unwrap();
+    let count=if later {
+        let n=run_bounded(&mut m,0x8042_94fa,0x8042_950e,"later_test_compare");
+        assert_eq!(read_u32(&mut m,stack+0x18),value);
+        let z=(m.uc.reg_read(RegisterARM::CPSR).unwrap()>>30)&1;
+        assert_eq!(z,(value==0xfeed_bead) as u64);
+        n
+    } else {
+        let n=run_bounded(&mut m,0x802c_0f6a,0x8013_0000,"early_parser_return");
+        assert_eq!(m.uc.reg_read(RegisterARM::R0).unwrap(),0);
+        assert_eq!(read_u32(&mut m,stack-8),value);
+        n
+    };
+    assert_eq!(read_u32(&mut m,OBJ+0x44),status);
+    assert_eq!(m.st.borrow().spi.tx_word_count(),0);
+    count
+}
+
+// Positive control for a LATER configured-state read, not actual initial
+// INIT2 or a successful configuration sequence. Original state 0x1E creates
+// TX20/RX8; explicitly install only the documented logical configuration
+// written by earlier guest states. Meaningful data is gated by all 160 clocks.
+fn later_configured_read_control(fw:&[u8],ppm:&[u8])->(u64,u64,u64) {
+    let (mut m,stack,c)=machine(fw,ppm);
+    init1(&mut m,stack,&c);
+    let mut registers=Bcm4329F0::default();
+    for (header,value) in [
+        ([1,0,0,0xc0],0x80),
+        ([1,8,0,0xc0],16),
+        ([1,0x10,0,0xc0],7),
+    ] {
+        registers.write(GspiHeader::from_guest_le(header),value).unwrap();
+    }
+    assert!(c.borrow_mut().install_register_snapshot_for_control(registers));
+    let (bytes,rx)=construct_state(&mut m,stack,0x1e,0x5a);
+    assert_eq!(bytes.len(),20); assert_eq!(rx,8);
+    assert!(bytes[4..].iter().all(|&x|x==0x5a));
+    select(&mut m,true);
+    write_setup(&mut m,10);
+    let write=run_bounded(&mut m,0x8073_a838,0x8073_a862,"write_before_os_helper");
+    assert_eq!(m.uc.reg_read(RegisterARM::R4).unwrap(),10);
+    assert_eq!(c.borrow().counters().logical_payload_words,0);
+    assert_eq!(c.borrow().counters().undefined_samples,14);
+    read_setup(&mut m,stack,2,RX);
+    let read=run_bounded(&mut m,0x8073_a6e6,0x8073_a726,"read_before_os_helper");
+    assert_eq!(read_u32(&mut m,RX),0xfeed_bead);
+    assert_eq!(c.borrow().counters().logical_payload_words,2);
+    // Exactly the remaining live status phase is unsupported. Do not complete
+    // it, run later completion or declare a successful actual transaction.
+    read_setup(&mut m,stack,2,RX+4);
+    let stopped=run_until_unmodeled_status(&mut m,0x8073_a6e6,&c);
+    assert_eq!(read_u32(&mut m,RX+4),0);
+    (write,read,stopped)
+}
+
+// Actual early completion dispatch through next control-write construction.
+// The RX buffers are explicit scratch inputs only; no F0 data/states supplied
+// to a running target. Early status is stored, but not used to choose the
+// next command. Then separately test the first new write-completion status
+// bit check on an independent scratch value, stopping before higher-level
+// retry or error handling. No OS helper is mocked and no WLAN-ready state.
+fn early_completion_control(fw:&[u8],ppm:&[u8],early_value:u32,early_status:u32,new_status:u32)->(u64,u64,u64) {
+    let (mut m,stack,_candidate)=machine(fw,ppm);
+    construct(&mut m,stack,false,0xa5);
+    write_u32(&mut m,RX,early_value);
+    write_u32(&mut m,RX+4,early_status);
+    // Original INIT2 constructor restores increment-address mode at
+    // 0x802c0f66 after transport returns. Explicit completed-call scratch
+    // context, NOT a simulated successful initial transport.
+    write_u32(&mut m,OBJ+0x28,1);
+    m.uc.reg_write(RegisterARM::R4,OBJ+0x600).unwrap();
+    m.uc.reg_write(RegisterARM::SP,stack).unwrap();
+    let dispatch=run_bounded(&mut m,0x8042_943e,TRANSPORT_VENEER,"next_control_write");
+    assert_eq!(read_u32(&mut m,OBJ+0x700+0x30),0x12);
+    assert_eq!(read_u32(&mut m,OBJ+0x44),early_status);
+    assert_eq!(m.uc.reg_read(RegisterARM::R1).unwrap(),TX);
+    assert_eq!(m.uc.reg_read(RegisterARM::R2).unwrap(),6);
+    assert_eq!(m.uc.reg_read(RegisterARM::R3).unwrap(),RX);
+    let sp=m.uc.reg_read(RegisterARM::SP).unwrap();
+    assert_eq!(read_u32(&mut m,sp),4);
+    let bytes=m.uc.mem_read_as_vec(TX,6).unwrap();
+    assert_eq!(&bytes[..5],&[1,0,0,0xc0,0x80]);
+    assert_eq!(read_u32(&mut m,OBJ+0x40),0);
+    assert_eq!(m.st.borrow().spi.tx_word_count(),0);
+    // Fresh parser input for the next write's own status trailer. In the
+    // Broadcom candidate data sheet Table 6 bit 2 is F1/F2/F3 write overflow.
+    // We show it matters, rather than invent a hardware status.
+    write_u32(&mut m,RX,new_status);
+    m.uc.reg_write(RegisterARM::R0,OBJ).unwrap();
+    m.uc.reg_write(RegisterARM::SP,stack).unwrap();
+    m.uc.reg_write(RegisterARM::LR,0x8013_0001).unwrap();
+    let checked=run_bounded(&mut m,0x802c_0f94,0x8013_0000,"new_write_status_return");
+    assert_eq!(read_u32(&mut m,OBJ+0x44),new_status);
+    let result=m.uc.reg_read(RegisterARM::R0).unwrap();
+    assert_eq!(result,((new_status>>2)&1) as u64);
+    (dispatch,checked,result)
+}
+
+fn main() {
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    assert_eq!(args.len(),4,"use existing exact-owner-archive runner");
+    assert_eq!(args[3],"fixed");
+    let fw=fs::read(&args[0]).expect("owner MCUSW");
+    let ppm=fs::read(&args[1]).expect("owner PPM");
+    let (a,init1a,stopa)=actual_descriptor_path(&fw,&ppm,0xa5);
+    let (b,init1b,stopb)=actual_descriptor_path(&fw,&ppm,0x5a);
+    assert_eq!((init1a,stopa),(init1b,stopb));
+    // Only report the number of scratch bytes left unchanged by constructors,
+    // never publish unrelated firmware data. These buffers contain test fills.
+    let padding_left_untouched=(4..20).filter(|&i|a[i]==0xa5 && b[i]==0x5a).count();
+    let (cmd,read,stop)=documented_read_control(&fw,&ppm);
+    let (provider1,_)=provider_route(&fw,&ppm,true);
+    let (provider2,provider_read)=provider_route(&fw,&ppm,false);
+    let first_a=parser_control(&fw,&ppm,0xfeed_bead,0x1234_5678,false);
+    let first_b=parser_control(&fw,&ppm,0x1122_3344,0xaabb_ccdd,false);
+    let later_a=parser_control(&fw,&ppm,0xfeed_bead,0x1234_5678,true);
+    let later_b=parser_control(&fw,&ppm,0x1122_3344,0xaabb_ccdd,true);
+    assert_eq!(first_a,first_b);
+    assert_eq!(later_a,later_b);
+    let (later_write,later_read,later_status)=later_configured_read_control(&fw,&ppm);
+    let variants=[
+        (0,0,0),
+        (u32::MAX,u32::MAX,4),
+        (0xfeed_bead,4,u32::MAX&!4),
+        (0xaaaa_5555,0x5555_aaaa,0xaaaa_5554),
+    ];
+    let mut early_counts=Vec::new();
+    for (value,status,next) in variants {
+        early_counts.push(early_completion_control(&fw,&ppm,value,status,next));
+    }
+    assert!(early_counts.iter().all(|x|x.0==early_counts[0].0));
+    println!("early_completion_control_cases={} same_next_INIT3_command=true dispatch_insns={} first_new_status_bit2_controls_return=true; scratch_only_not_bus",early_counts.len(),early_counts[0].0);
+    println!("later_configured_control_TX20_write_insns={later_write} RX4_read_insns={later_read} logical_FEEDBEAD_stored=true RX4_status_stop_insns={later_status}; actual_configuration_replay=not_established");
+    println!("candidate_provider_dispatch_init1={provider1} init2={provider2} remaining_read_dispatch={provider_read} manual_cs_no_intervening_deassert=true scratch_parser_early_both={first_a} later_compare_both={later_a} earlier_value_discarded=true later_value_compared=true; full_OS_provider_state=not_established");
+    println!("actual_INIT1_write_insns={init1a} descriptor_TX20_RX8_untouched_padding={padding_left_untouched}/16 normal_candidate_stops_at_unknown_status_during_write_insns={stopa} documented_control_cmd_insns={cmd} actual_read_helper_insns={read} documented_test_value_recovered=true unsupported_status_stop_insns={stop}; complete_guest_INIT2=not_established");
+}
