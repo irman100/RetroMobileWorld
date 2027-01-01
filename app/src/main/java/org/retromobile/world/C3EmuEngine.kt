@@ -306,10 +306,12 @@ class C3EmuEngine : PhoneSystemEngine {
                     val averageMs = if (windowCycles == 0) 0.0
                         else windowCycleNanos / 1_000_000.0 / windowCycles
                     val maxMs = maxCycleNanos / 1_000_000.0
+                    val nativePerf = runCatching { C3EmuNative.nativePerfStats() }
+                        .getOrDefault("unavailable")
                     Log.i(
                         "C3EmuPerf",
                         "cycleHz=$cycleHz deliveredFps=$frameHz " +
-                            "cycleAvgMs=$averageMs cycleMaxMs=$maxMs"
+                            "deliveryKind=dirtySnapshots cycleAvgMs=$averageMs cycleMaxMs=$maxMs guest=$nativePerf"
                     )
                     Log.i("C3EmuTrace", "capture=first-touch $nativeTrace")
                     Log.i("C3EmuBus", "capture=spi-mmio $nativeBusTrace")

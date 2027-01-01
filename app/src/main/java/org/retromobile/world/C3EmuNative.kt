@@ -23,6 +23,7 @@ internal object C3EmuNative {
     external fun nativeKey(index: Int, down: Int)
     external fun nativeKeyTraceConfig(enabled: Int)
     external fun nativeKeyTraceStats(): String
+    external fun nativePerfStats(): String
     external fun nativeStats(): String
     external fun nativeTraceStats(): String
     external fun nativeBusTraceStats(): String
